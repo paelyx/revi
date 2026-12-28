@@ -1,0 +1,32 @@
+# Paelyx.Revi
+
+Revi is a lightweight terminal code reader for Windows, PowerShell 7 and WezTerm. The MVP is read-only. Keep project files, the Git index, working tree and history unchanged when browsing.
+
+## Before making changes
+
+Read `README.md`, `Paelyx.Revi.slnx` and the relevant project files. When available, consult the local `.ai/mvp/Revi-MVP.md` and the brief for the current task. Keep local planning files out of Git.
+
+## Architecture
+
+The initial solution contains the host and two test projects. Add the planned components as their use cases arrive.
+
+- `Paelyx.Revi.Host` parses startup arguments and wires the adapters together in `Program.cs`.
+- `Paelyx.Revi.Application` owns the reading session, navigation, tab rules and use cases. Define ports next to the use cases that need them. Keep the core independent of terminal libraries, disk I/O and Git implementations.
+- `Paelyx.Revi.FileSystem` reads directories and files and translates failures into typed application errors.
+- `Paelyx.Revi.Terminal` maps input to commands, renders session state and restores the terminal on exit.
+
+Each adapter references only `Application` among Revi projects. Keep shared build settings in `src/Directory.Build.props` and `tests/Directory.Build.props`. Follow `.editorconfig` and give each top-level C# type its own file.
+
+## Terminal behavior
+
+Use English for UI messages and preserve paths and user input verbatim. Keep navigation responsive during reads, highlighting and Git queries. Ignore stale preview results, including errors, even when the user returns to the same file.
+
+For interactive changes, check keyboard navigation and cursor restoration in WezTerm. For preview changes, compare responsiveness using the MVP scenarios.
+
+## Verification
+
+Run `dotnet test Paelyx.Revi.slnx -c Release` from the repository root. Use `./run.ps1` for a manual startup check.
+
+- Use `Paelyx.Revi.Host.Tests` for unit tests and `Paelyx.Revi.IntegrationTests` for process, filesystem and Git scenarios.
+- Write tests in English. Use other languages when testing localized input or file names.
+- For filesystem and Git tests, create fixtures under a fresh `Directory.CreateTempSubdirectory()`. Limit cleanup to that directory and avoid following symlinks or junctions.
