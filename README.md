@@ -1,17 +1,33 @@
 # Revi
 
-Revi is a lightweight terminal code reader. Planned features include syntax highlighting, fast code navigation, and Git diff review.
-
-The initial host prints a startup message and exits.
+Revi is a read-only terminal code reader for Windows and WezTerm.
+Browse files on the left and read the selected file on the right.
 
 ## Getting started
 
-Use PowerShell 7 and the .NET SDK specified in [global.json](global.json). Local builds and CI accept newer stable patches in the same SDK feature band. Run these commands from the repository root.
+Use PowerShell 7 and the .NET SDK specified in [global.json](global.json).
+Local builds and CI accept newer stable patches in the same SDK feature band.
+Run these commands from the repository root.
 
 ```powershell
-./run.ps1
+./run.ps1 .
+./run.ps1 .\src\Paelyx.Revi.Host\Program.cs
 dotnet test Paelyx.Revi.slnx -c Release
 ```
+
+With no argument Revi opens the current directory.
+It selects `README.md` when present, otherwise the first file by name.
+Only the top level is shown. Pass a subdirectory or a file to open it directly.
+
+| Key | Action |
+| --- | --- |
+| ↑ / ↓ | Preview the previous or next file |
+| ← / → | Scroll long lines horizontally |
+| PgUp / PgDn | Scroll the preview by one page |
+| Ctrl+Q | Return to the shell |
+
+Previews support UTF-8 and BOM-marked Unicode text up to 2 MiB.
+Binary files, unsupported encodings and larger files show a message.
 
 ## Continuous integration
 

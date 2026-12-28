@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../Paelyx.Revi.Application/Paelyx.Revi.Application.csproj" />
+  </ItemGroup>
+</Project>
