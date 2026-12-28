@@ -1,6 +1,6 @@
 using Xunit;
 
-namespace Paelix.Revi.Host.Tests;
+namespace Paelyx.Revi.Host.Tests;
 
 public sealed class ProgramTests
 {

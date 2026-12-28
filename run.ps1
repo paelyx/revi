@@ -1,1 +1,1 @@
-dotnet run --project "$PSScriptRoot/src/Paelix.Revi.Host" -c Release @args
+dotnet run --project "$PSScriptRoot/src/Paelyx.Revi.Host" -c Release -- @args

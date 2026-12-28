@@ -1,4 +1,4 @@
-namespace Paelix.Revi.Host;
+namespace Paelyx.Revi.Host;
 
 internal static class Program
 {

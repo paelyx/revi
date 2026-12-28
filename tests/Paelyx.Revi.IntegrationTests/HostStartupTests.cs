@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using Xunit;
 
-namespace Paelix.Revi.IntegrationTests;
+namespace Paelyx.Revi.IntegrationTests;
 
 public sealed class HostStartupTests
 {
@@ -10,7 +10,7 @@ public sealed class HostStartupTests
     {
         var startInfo = new ProcessStartInfo("dotnet")
         {
-            ArgumentList = { Path.Combine(AppContext.BaseDirectory, "Paelix.Revi.Host.dll") },
+            ArgumentList = { Path.Combine(AppContext.BaseDirectory, "Paelyx.Revi.Host.dll") },
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true

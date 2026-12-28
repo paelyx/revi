@@ -6,11 +6,11 @@ The initial host prints a startup message and exits.
 
 ## Getting started
 
-Run these commands from the repository root with the .NET 10 SDK and PowerShell 7.
+Use PowerShell 7 and the .NET SDK specified in [global.json](global.json). Local builds and CI accept newer stable patches in the same SDK feature band. Run these commands from the repository root.
 
 ```powershell
 ./run.ps1
-dotnet test Paelix.Revi.slnx -c Release
+dotnet test Paelyx.Revi.slnx -c Release
 ```
 
 ## Continuous integration
@@ -19,8 +19,8 @@ dotnet test Paelix.Revi.slnx -c Release
 
 | Suite | Command |
 | --- | --- |
-| Unit | `dotnet test tests/Paelix.Revi.Host.Tests -c Release` |
-| Integration | `dotnet test tests/Paelix.Revi.IntegrationTests -c Release` |
+| Unit | `dotnet test tests/Paelyx.Revi.Host.Tests -c Release` |
+| Integration | `dotnet test tests/Paelyx.Revi.IntegrationTests -c Release` |
 
 The run summary shows combined coverage. Download the `test-coverage` artifact for the Cobertura XML report.
 
