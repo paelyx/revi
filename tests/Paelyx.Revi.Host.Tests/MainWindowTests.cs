@@ -56,10 +56,16 @@ public sealed class MainWindowTests
         window.Handle(ConsoleKey.DownArrow);
         window.Handle(ConsoleKey.RightArrow);
         session.UpdateReads();
-        var loading = window.Render(80, 10);
-        Assert.Contains(TerminalTheme.Cursor + "   B.txt", loading);
-        Assert.Contains("Loading…", loading);
+        var selection = window.Render(80, 10, now: 100);
+        Assert.Contains(TerminalTheme.Cursor + "   B.txt", selection);
+        Assert.DoesNotContain("Loading…", selection);
+        Assert.DoesNotContain("\e[2;20H", selection);
         Assert.Equal(0, session.FirstColumn);
+        Assert.Equal(40, window.NextRefresh(100));
+        Assert.Empty(window.Render(80, 10, now: 139, changed: false));
+        var loading = window.Render(80, 10, now: 140, changed: false);
+        Assert.Contains("Loading…", loading);
+        Assert.Equal(Timeout.Infinite, window.NextRefresh(140));
 
         window.Handle(ConsoleKey.DownArrow);
         session.UpdateReads();
@@ -69,6 +75,51 @@ public sealed class MainWindowTests
         data.Pending.SetResult(new([], ReadError.AccessDenied));
         session.UpdateReads();
         Assert.Empty(window.Render(80, 10));
+    }
+
+    [Fact]
+    public void Render_FastRead_UpdatesTitleAndTextTogetherWithoutLoadingFrame()
+    {
+        var data = new Builder().WithFile("A.txt", "before").WithPendingFile("B.txt");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        window.Render(80, 10);
+        window.Handle(ConsoleKey.DownArrow);
+        session.UpdateReads();
+        var selection = window.Render(80, 10, now: 20);
+        Assert.DoesNotContain(TerminalTheme.Title + " B.txt ", selection);
+        Assert.DoesNotContain("Loading…", selection);
+
+        data.Pending.SetResult(new(["after"]));
+        session.UpdateReads();
+        var preview = window.Render(80, 10, now: 21);
+
+        Assert.Contains(TerminalTheme.Title + " B.txt ", preview);
+        Assert.Contains("after", preview);
+        Assert.Equal(Timeout.Infinite, window.NextRefresh(21));
+        Assert.Empty(window.Render(80, 10, now: 60, changed: false));
+    }
+
+    [Fact]
+    public void Handle_MovingUpAfterScrolling_KeepsTheVisibleRowsUntilTheTopEdge()
+    {
+        var data = new Builder().WithFile("A").WithFile("B").WithFile("C").WithFile("D");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        window.Render(80, 6);
+        for (var i = 0; i < 3; i++)
+            window.Handle(ConsoleKey.DownArrow);
+        session.UpdateReads();
+        window.Render(80, 6);
+
+        window.Handle(ConsoleKey.UpArrow);
+        session.UpdateReads();
+        var changes = window.Render(80, 6);
+
+        Assert.Contains(TerminalTheme.Cursor + "   C", changes);
+        Assert.DoesNotContain("\e[2;2H", changes);
+        Assert.False(window.Handle(ConsoleKey.F12));
+        Assert.Contains("\e[2J", window.Render(90, 8, changed: false));
     }
 
     private static ReadingSession Prepare(Builder data)

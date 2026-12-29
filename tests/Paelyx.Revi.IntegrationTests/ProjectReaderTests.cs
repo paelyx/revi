@@ -57,6 +57,62 @@ public sealed class ProjectReaderTests
     }
 
     [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ReadFile_DecodesWideTextBeforeTestingForNul(bool bigEndian, bool utf32)
+    {
+        Encoding encoding = utf32 ? new UTF32Encoding(bigEndian, true) : new UnicodeEncoding(bigEndian, true);
+        using var data = new Fixture().WithFile("wide.txt", "a\r\n界", encoding);
+
+        var preview = await _reader.ReadFileAsync(data.PathOf("wide.txt"), CancellationToken.None);
+
+        Assert.Equal(["a", "界"], preview.Lines);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReadFile_PreservesUtf8LineBoundariesAndSnapshotAfterTheFileChanges(bool bom)
+    {
+        using var data = new Fixture().WithFile("mixed.txt", "\nПривет\r界\r\n\r\n👩‍💻\n", new UTF8Encoding(bom));
+        var path = data.PathOf("mixed.txt");
+
+        var preview = await _reader.ReadFileAsync(path, CancellationToken.None);
+        File.WriteAllText(path, "changed");
+
+        Assert.Equal("👩‍💻", preview.Lines[4]);
+        Assert.Equal(["", "Привет", "界", "", "👩‍💻"], preview.Lines);
+    }
+
+    [Fact]
+    public async Task ReadFile_InvalidUtf8OutsideTheFirstPage_RejectsTheWholePreview()
+    {
+        using var data = new Fixture().WithFile("invalid.txt", "");
+        var path = data.PathOf("invalid.txt");
+        var bytes = new byte[70_000];
+        Array.Fill(bytes, (byte)'\n');
+        bytes[^1] = 0xC2;
+        File.WriteAllBytes(path, bytes);
+
+        var preview = await _reader.ReadFileAsync(path, CancellationToken.None);
+
+        Assert.Equal(ReadError.Binary, preview.Error);
+        Assert.Empty(preview.Lines);
+    }
+
+    [Fact]
+    public async Task ReadFile_LongLineAcrossReadBoundaries_PreservesAllText()
+    {
+        var line = new string('a', 65_535) + "界";
+        using var data = new Fixture().WithFile("long.txt", line + "\r\nend");
+
+        var preview = await _reader.ReadFileAsync(data.PathOf("long.txt"), CancellationToken.None);
+
+        Assert.Equal([line, "end"], preview.Lines);
+    }
+
+    [Theory]
     [InlineData("", null)]
     [InlineData("a\0b", ReadError.Binary)]
     public async Task ReadFile_DistinguishesEmptyAndBinaryFiles(string content, ReadError? expected)

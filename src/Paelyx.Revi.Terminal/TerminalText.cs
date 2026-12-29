@@ -14,7 +14,9 @@ internal static class TerminalText
         if (width <= 0)
             return "";
 
-        if (!text.AsSpan().ContainsAnyExceptInRange(' ', '~'))
+        // Include one more character to catch a combining mark at the right edge.
+        var prefix = (int)Math.Min(text.Length, (long)offset + width + 1);
+        if (!text.AsSpan(0, prefix).ContainsAnyExceptInRange(' ', '~'))
         {
             if (offset >= text.Length)
                 return "";
@@ -22,19 +24,21 @@ internal static class TerminalText
             return clipped ? string.Concat(text.AsSpan(offset, width - 1), "…") : text[offset..];
         }
 
-        var result = new StringBuilder();
+        var result = new StringBuilder(Math.Min(width, text.Length));
         var columns = 0;
         var last = 0;
-        var elements = StringInfo.GetTextElementEnumerator(text);
-        while (elements.MoveNext())
+        var remaining = text.AsSpan();
+        while (!remaining.IsEmpty)
         {
-            var element = elements.GetTextElement();
-            if (element == "\t")
-                element = new string(' ', 4 - columns % 4);
+            var length = StringInfo.GetNextTextElementLength(remaining);
+            var element = remaining[..length];
+            remaining = remaining[length..];
+            if (element[0] == '\t')
+                element = "    ".AsSpan(columns % 4);
             else if (char.IsControl(element[0]))
                 element = "�";
 
-            var size = UnicodeCalculator.GetWidth(element);
+            var size = element.Length == 1 && element[0] is >= ' ' and <= '~' ? 1 : UnicodeCalculator.GetWidth(element);
             columns += size;
             if (columns <= offset)
                 continue;

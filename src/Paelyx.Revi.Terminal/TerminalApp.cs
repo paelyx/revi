@@ -11,21 +11,20 @@ public static class TerminalApp
         var window = new MainWindow(session);
         while (true)
         {
+            var changed = false;
             while (Console.KeyAvailable)
             {
                 var key = Console.ReadKey(intercept: true);
                 if (key is { Key: ConsoleKey.Q, Modifiers: ConsoleModifiers.Control })
                     return;
                 if (key.Modifiers == 0)
-                    window.Handle(key.Key);
+                    changed |= window.Handle(key.Key);
             }
 
-            session.UpdateReads();
-            var frame = window.Render(Console.WindowWidth, Console.WindowHeight);
-            if (frame.Length > 0)
-                Console.Write(frame);
+            changed |= session.UpdateReads();
+            console.Write(window.Render(Console.WindowWidth, Console.WindowHeight, Environment.TickCount64, changed));
 
-            console.Wait(session.PendingRead);
+            console.Wait(session.PendingRead, window.NextRefresh(Environment.TickCount64));
         }
     }
 }

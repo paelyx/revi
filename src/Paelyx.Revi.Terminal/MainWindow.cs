@@ -9,38 +9,50 @@ internal sealed class MainWindow(ReadingSession session)
     private readonly AnsiFrame _frame = new();
     private int _width;
     private int _height;
+    private int _treeFirst;
     private bool _canScrollRight;
+    private long? _loadingAt;
+    private bool _hasContent;
 
     private int Rows => Math.Max(1, _height - 3);
 
-    public void Handle(ConsoleKey key)
+    public bool Handle(ConsoleKey key)
     {
         switch (key)
         {
             case ConsoleKey.UpArrow:
             case ConsoleKey.DownArrow:
-                session.MoveFile(key == ConsoleKey.UpArrow ? -1 : 1);
-                break;
+                return session.MoveFile(key == ConsoleKey.UpArrow ? -1 : 1);
             case ConsoleKey.PageUp:
             case ConsoleKey.PageDown:
+                var previous = session.FirstLine;
                 session.Scroll(key == ConsoleKey.PageUp ? -Rows : Rows, Rows);
-                break;
-            case ConsoleKey.LeftArrow:
+                return session.FirstLine != previous;
+            case ConsoleKey.LeftArrow when session.FirstColumn > 0:
                 session.ScrollHorizontally(-8);
-                break;
+                return true;
             case ConsoleKey.RightArrow when _canScrollRight && session.Preview is not null:
                 session.ScrollHorizontally(8);
-                break;
+                return true;
+            default:
+                return false;
         }
     }
 
-    public string Render(int width, int height)
+    public int NextRefresh(long now) => _loadingAt is { } due ? (int)Math.Max(0, due - now) : Timeout.Infinite;
+
+    public string Render(int width, int height, long now = 0, bool changed = true)
     {
         var resized = (_width, _height) != (width, height);
+        if (!changed && !resized && NextRefresh(now) != 0)
+            return "";
+
         if (resized)
         {
             (_width, _height) = (width, height);
             session.Scroll(0, Rows);
+            _loadingAt = null;
+            _hasContent = false;
             _frame.Clear();
         }
 
@@ -57,8 +69,20 @@ internal sealed class MainWindow(ReadingSession session)
             DrawBorder(left, right);
 
         DrawTree(left);
-        DrawPreview(left + 2, right);
         DrawStatus(width, height - 1);
+
+        // Move the selection immediately. Keep the last complete preview and its own
+        // title together until the next file is ready or a slow read needs feedback.
+        if (_hasContent && session.Preview is null && session.Selected is not null)
+        {
+            _loadingAt ??= now + 40;
+            if (now < _loadingAt)
+                return _frame.Flush();
+        }
+
+        _loadingAt = null;
+        _hasContent = session.Preview is { Error: null, Lines.Count: > 0 };
+        DrawPreview(left + 2, right);
         return _frame.Flush();
     }
 
@@ -86,10 +110,18 @@ internal sealed class MainWindow(ReadingSession session)
     {
         var name = Path.GetFileName(session.Root);
         _frame.Write(0, 0, width + 2, $"{TerminalTheme.Frame}┌{Title(name.Length == 0 ? session.Root : name, width)}┬");
-        var first = Math.Max(0, session.SelectedIndex - Rows + 1);
-        for (var row = 0; row < Rows && first + row < session.Entries.Count; row++)
+        var selected = Math.Max(0, session.SelectedIndex);
+        _treeFirst = Math.Clamp(_treeFirst, Math.Max(0, selected - Rows + 1), selected);
+        _treeFirst = Math.Min(_treeFirst, Math.Max(0, session.Entries.Count - Rows));
+        for (var row = 0; row < Rows; row++)
         {
-            var index = first + row;
+            var index = _treeFirst + row;
+            if (index >= session.Entries.Count)
+            {
+                _frame.Write(1, row + 1, width, "");
+                continue;
+            }
+
             var entry = session.Entries[index];
             var style = entry.IsDirectory ? TerminalTheme.Directory : TerminalTheme.Text;
             var text = TerminalText.Clip((entry.IsDirectory ? " ▸ " : "   ") + entry.Name, width);

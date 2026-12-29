@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
-using System.Text;
 using Microsoft.Win32.SafeHandles;
 
 namespace Paelyx.Revi.Terminal;
@@ -8,6 +7,7 @@ namespace Paelyx.Revi.Terminal;
 internal sealed class WindowsConsole : IDisposable
 {
     private const int WindowInput = 0x08;
+    private const int MouseInput = 0x10;
     private const int ProcessedInput = 0x01;
     private const int VirtualTerminalInput = 0x200;
     private const int ProcessedOutput = 0x01;
@@ -17,8 +17,10 @@ internal sealed class WindowsConsole : IDisposable
     private readonly nint _output = GetStdHandle(-11);
     private readonly int _inputMode;
     private readonly int _outputMode;
-    private readonly Encoding _encoding = Console.OutputEncoding;
     private readonly InputHandle _ready;
+    private readonly AutoResetEvent _readReady;
+    private readonly WaitHandle[] _signals;
+    private Task? _observed;
     private readonly string _title = OperatingSystem.IsWindows() ? Console.Title : "";
     private bool _entered;
 
@@ -28,14 +30,15 @@ internal sealed class WindowsConsole : IDisposable
             throw new Win32Exception();
 
         _ready = new InputHandle(_input);
+        _readReady = new AutoResetEvent(false);
+        _signals = [_ready, _readReady];
         try
         {
-            if (!SetConsoleMode(_input, (_inputMode | WindowInput) & ~(ProcessedInput | VirtualTerminalInput))
+            if (!SetConsoleMode(_input, (_inputMode | WindowInput) & ~(ProcessedInput | MouseInput | VirtualTerminalInput))
                 || !SetConsoleMode(_output, _outputMode | ProcessedOutput | VirtualTerminalProcessing))
                 throw new Win32Exception();
 
-            Console.OutputEncoding = Encoding.Unicode;
-            Console.Write("\e[?1049h\e[?25l");
+            Write("\e[?1049h\e[?25l");
             _entered = true;
             Console.Title = "Revi";
         }
@@ -46,13 +49,40 @@ internal sealed class WindowsConsole : IDisposable
         }
     }
 
-    public void Wait(IAsyncResult? read)
+    public void Write(string frame)
     {
-        // Input (including resizes) and completion both stay signaled until consumed.
-        if (read is null)
-            _ready.WaitOne();
-        else if (!read.IsCompleted)
-            WaitHandle.WaitAny([_ready, read.AsyncWaitHandle]);
+        // Bypass Console.Out's small text buffer. Normally the entire frame fits in one write.
+        while (frame.Length > 0)
+        {
+            if (!WriteConsoleW(_output, frame, frame.Length, out var written, 0))
+                throw new Win32Exception();
+            if (written == 0)
+                throw new IOException("Console write made no progress.");
+            frame = frame[written..];
+        }
+    }
+
+    public void Wait(Task? read, int timeout)
+    {
+        // Use one signal for the session instead of materializing a kernel handle
+        // for each Task. Only ReadingSession can apply a result after a wakeup.
+        if (read != _observed)
+        {
+            _observed = read;
+            read?.ConfigureAwait(false).GetAwaiter().OnCompleted(Wake);
+        }
+
+        WaitHandle.WaitAny(_signals, timeout);
+    }
+
+    private void Wake()
+    {
+        // An abandoned read may complete after the console has been closed.
+        lock (_readReady)
+        {
+            if (_entered)
+                _readReady.Set();
+        }
     }
 
     public void Dispose()
@@ -61,7 +91,7 @@ internal sealed class WindowsConsole : IDisposable
         {
             if (_entered)
             {
-                Console.Write("\e[?2026l\e[0m\e[?1049l\e[?25h");
+                Write("\e[?2026l\e[0m\e[?1049l\e[?25h");
                 Console.Title = _title;
             }
         }
@@ -70,7 +100,11 @@ internal sealed class WindowsConsole : IDisposable
             SetConsoleMode(_input, _inputMode);
             SetConsoleMode(_output, _outputMode);
             _ready.Dispose();
-            Console.OutputEncoding = _encoding;
+            lock (_readReady)
+            {
+                _entered = false;
+                _readReady.Dispose();
+            }
         }
     }
 
@@ -87,4 +121,7 @@ internal sealed class WindowsConsole : IDisposable
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetConsoleMode(nint handle, int mode);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool WriteConsoleW(nint handle, string text, int length, out int written, nint reserved);
 }

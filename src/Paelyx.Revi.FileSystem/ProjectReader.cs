@@ -51,8 +51,31 @@ public sealed class ProjectReader : IProjectReader
 
             // Limit the snapshot even if another process keeps appending to the file.
             var bytes = new byte[length];
-            var count = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+            var count = 0;
+            while (count < bytes.Length)
+            {
+                token.ThrowIfCancellationRequested();
+                var read = stream.Read(bytes, count, Math.Min(bytes.Length - count, 64 * 1024));
+                if (read == 0)
+                    break;
+                count += read;
+            }
+
             token.ThrowIfCancellationRequested();
+            var data = bytes.AsMemory(0, count);
+            // Both little-endian BOMs start with FF FE. NULs are normal in UTF-16/32.
+            var wide = data.Span is [0xFF, 0xFE, ..] or [0xFE, 0xFF, ..] or [0, 0, 0xFE, 0xFF, ..];
+            if (!wide)
+            {
+                if (data.Span.Contains((byte)0) || !System.Text.Unicode.Utf8.IsValid(data.Span))
+                    return new([], ReadError.Binary);
+                if (data.Span.StartsWith(Encoding.UTF8.Preamble))
+                    data = data[Encoding.UTF8.Preamble.Length..];
+                if (Utf8Lines.TryCreate(data, token) is { } indexed)
+                    return new(indexed);
+            }
+
+            // Decode BOM-marked UTF-16/32 and unusually long lines on the worker.
             using var reader = new StreamReader(new MemoryStream(bytes, 0, count), Utf8, detectEncodingFromByteOrderMarks: true);
             var lines = new List<string>();
             while (reader.ReadLine() is { } line)

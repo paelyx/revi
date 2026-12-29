@@ -18,11 +18,13 @@ kernel = c.WinDLL("kernel32", use_last_error=True)
 kernel.GetStdHandle.restype = c.c_void_p
 
 
-def fixture(data, stress):
+def fixture(data, stress, unicode):
     data.mkdir(parents=True)
     for i in range(1, 321):
         path = data / f"entry-{i:03}.txt"
         lines = [f"Preview {i:03} line {n:03} - reading a sample document in the terminal." for n in range(1, 101)]
+        if unicode:
+            lines = [line + "\tКомментарий — 界 👩‍💻 e\u0301  " * 9 for line in lines]
         content = "\r\n".join(lines).encode()
         if stress:
             if i % 10 == 6:
@@ -34,7 +36,7 @@ def fixture(data, stress):
         path.write_bytes(content)
 
 
-def series(baseline, stress):
+def series(baseline, stress, unicode, candidate_first):
     folder = ROOT / "artifacts/measurements" / uuid.uuid4().hex[:12]
     folder.mkdir(parents=True)
     print(folder, flush=True)
@@ -42,20 +44,26 @@ def series(baseline, stress):
     if baseline:
         apps["baseline"] = str(baseline.resolve(strict=True))
     apps["revi"] = str(HOST.resolve(strict=True))
-    if not stress:
+    if not stress and not unicode:
         apps["yazi"] = shutil.which("yazi")
     versions = {exe: sp.check_output([exe, "--version"], text=True).strip()
-                for exe in ("wezterm", "dotnet", "pwsh", "yazi") if exe != "yazi" or not stress}
+                for exe in ("wezterm", "dotnet", "pwsh", "yazi") if exe != "yazi" or "yazi" in apps}
     versions["stress"] = stress
+    versions["unicode"] = unicode
     versions["commit"] = sp.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    versions["terminal_sha256"] = {
-        app: hashlib.sha256(Path(exe).with_name("Paelyx.Revi.Terminal.dll").read_bytes()).hexdigest()
+    versions["dirty"] = bool(sp.check_output(["git", "status", "--porcelain"], cwd=ROOT))
+    versions["assembly_sha256"] = {
+        app: {dll.name: hashlib.sha256(dll.read_bytes()).hexdigest()
+              for dll in sorted(Path(exe).parent.glob("Paelyx.Revi.*.dll"))}
         for app, exe in apps.items() if app != "yazi"}
-    versions["runs"] = list(apps) * 2
+    order = list(apps)
+    if baseline and candidate_first:
+        order[:2] = ["revi", "baseline"]
+    versions["runs"] = order + order[::-1]
     versions["apps"] = apps
     with tempfile.TemporaryDirectory(prefix="revi-bench-") as tmp:
         data = Path(tmp) / "fixture/data"
-        fixture(data, stress)
+        fixture(data, stress, unicode)
         versions["data_dir"] = str(data)
         (folder / "versions.json").write_text(json.dumps(versions, indent=2))
         sp.run(["wezterm", "--config", "initial_cols=293", "--config", "initial_rows=69",
@@ -70,7 +78,7 @@ def record(folder):
         prefix = folder / f"{app}-{i}"
         sp.run(["wezterm", "record", "-o", str(prefix.with_suffix(".cast")),
                 "--cwd", versions["data_dir"], "--", sys.executable, __file__,
-                "--feed", str(prefix), versions["apps"][app]], check=True)
+                "--feed", str(prefix), versions["apps"][app], *(["--unicode"] if versions["unicode"] else [])], check=True)
         if not prefix.with_suffix(".json").exists():
             raise RuntimeError(f"No data for {prefix}")
 
@@ -114,7 +122,17 @@ def until(stamp):
     time.sleep(max(0, stamp - time.perf_counter()))
 
 
-def feed(prefix, exe):
+def extra_keys():
+    # Reverse within the viewport, then exercise the last page and horizontal panning.
+    commands = [(38, 72)] * 60 + [(34, 81), (39, 77), (37, 75), (33, 73)] * 5
+    stamps = []
+    for vk, scan in commands:
+        stamps.append(key(vk, scan))
+        until(stamps[-1] + (1/30 if vk == 38 else .1))
+    return stamps
+
+
+def feed(prefix, exe, unicode):
     start = time.perf_counter()
     p = sp.Popen([exe])
     try:
@@ -136,6 +154,9 @@ def feed(prefix, exe):
         until(keys[-1] + .12)
         busy.append(sample(p))
         until(keys[-1] + .6)
+        extra = extra_keys() if unicode else []
+        if extra:
+            until(extra[-1] + .6)
         b = marker(1)
         time.sleep(.5)
         steady = [sample(p)]
@@ -152,18 +173,21 @@ def feed(prefix, exe):
             p.kill()
             p.wait()
     payload = dict(exe=exe, keys=keys, markers=[a, b], steady=steady, busy=busy, exit=p.returncode,
-                   peak_bytes=peak, settled_bytes=settled)
+                   peak_bytes=peak, settled_bytes=settled, extra=extra)
     prefix.with_suffix(".json").write_text(json.dumps(payload, indent=2))
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--feed"]:
-        feed(Path(sys.argv[2]), sys.argv[3])
+        feed(Path(sys.argv[2]), sys.argv[3], "--unicode" in sys.argv[4:])
     elif sys.argv[1:2] == ["--record"]:
         record(Path(sys.argv[2]))
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--baseline", type=Path, help="Saved Release Revi executable")
-        parser.add_argument("--stress", action="store_true", help="Revi only, with large, binary and oversized files")
+        parser.add_argument("--candidate-first", action="store_true", help="Swap the Revi builds for a follow-up series")
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument("--stress", action="store_true", help="Revi only, with large, binary and oversized files")
+        mode.add_argument("--unicode", action="store_true", help="Revi only, with long lines, Up, paging and panning")
         args = parser.parse_args()
-        series(args.baseline, args.stress)
+        series(args.baseline, args.stress, args.unicode, args.candidate_first)

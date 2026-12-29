@@ -75,6 +75,42 @@ def cpu(samples):
     return 100 * (b - a) / (end - start)
 
 
+def extra_metrics(keys, recorded):
+    require(len(keys) == 80, "Incomplete Unicode input")
+    metrics = defaultdict(list)
+    pos = 146
+    preview = 146
+    page = 0
+    expected = ("Preview 086 line 035", "086 line 035", "Preview 086 line 035", "Preview 086 line 001")
+    for when, body, size in recorded:
+        selected = selection(body, pos, False)
+        if selected is not None:
+            require(selected == pos - 1 and selected >= 86, f"Unexpected Up movement to {selected}")
+            pos = selected
+            metrics["up"].append((when - keys[145-pos]) * 1000)
+            metrics["up_bytes"].append(size)
+        if when < keys[60]:
+            match = re.search(r"Preview (\d{3}) line 001", body)
+            if match:
+                require(int(match[1]) == pos == preview - 1, "Missing or stale preview after Up")
+                preview = pos
+                metrics["up_preview"].append((when - keys[145-pos]) * 1000)
+            else:
+                require(selected or "Loading" in body, "Unknown Up frame")
+            continue
+
+        # With 100 lines and 66 rows the last page starts on line 35.
+        # Right shifts exactly eight columns, hiding the "Preview " prefix.
+        first = re.search(r"(?:Preview )?\d{3} line \d{3}", body)
+        require(page < 20 and first and first[0] == expected[page % 4] and "👩‍💻" in body, "Unexpected page or pan")
+        action = "page" if page % 4 in (0, 3) else "pan"
+        metrics[action].append((when - keys[60+page]) * 1000)
+        page += 1
+    require(pos == 86 and page == 20 and len(metrics["up_preview"]) == 60, "Incomplete Unicode run")
+    require(all(min(samples) >= 0 for samples in metrics.values()), "Output before input")
+    return metrics
+
+
 def examine(path, stress=False):
     data = json.loads(path.with_suffix(".json").read_text())
     keys = data["keys"]
@@ -82,9 +118,16 @@ def examine(path, stress=False):
     yazi = path.name.startswith("yazi")
     moves, previews = {}, {}
     pos = preview = 1
-    total_bytes = 0
+    total_bytes = frame_count = loading = 0
+    extra = data.get("extra")
+    recorded = []
     for when, body, size in frames(path, data["markers"]):
+        if extra and when >= extra[0]:
+            recorded.append((when, body, size))
+            continue
         total_bytes += size
+        frame_count += 1
+        loading += "Loading…" in body
         selected = selection(body, pos, yazi)
         if selected == pos:
             # Terminal.Gui redraws the selection again when the preview finishes.
@@ -107,7 +150,9 @@ def examine(path, stress=False):
             digits = partial[1]
             preview = int(f"{preview:03}"[:-len(digits)] + digits)
         else:
-            require(yazi or (selected and "Loading" in body), "Unknown Revi frame")
+            # A quick move may leave the last text or an existing loading message in place.
+            selection_only = selected and "\033[2;62H" not in body
+            require(yazi or selection_only or ("Loading…" in body and pos not in previews), "Unknown Revi frame")
             continue
         require(preview == pos, f"Preview {preview} for selection {pos}")
         previews.setdefault(pos, when)
@@ -125,8 +170,12 @@ def examine(path, stress=False):
                    busy_cpu=[cpu(data["busy"])], idle_cpu=[cpu(data["steady"])],
                    read_bytes=[data["busy"][1][2] - data["busy"][0][2]], output_bytes=[total_bytes])
     if not yazi:
+        metrics["frames"] = [frame_count]
+        metrics["loading"] = [loading]
         metrics["move"] = [v for i, v in latency.items() if 26 < i <= 66]
         metrics["scroll"] = [v for i, v in latency.items() if i > 66]
+    if extra:
+        metrics.update(extra_metrics(extra, recorded))
     if "peak_bytes" in data:
         metrics["peak_mib"] = [data["peak_bytes"] / 2**20]
         metrics["settled_mib"] = [data["settled_bytes"] / 2**20]
