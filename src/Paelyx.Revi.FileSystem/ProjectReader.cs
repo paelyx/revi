@@ -7,6 +7,10 @@ public sealed class ProjectReader : IProjectReader
 {
     private const int MaxPreviewBytes = 2 * 1024 * 1024;
     private static readonly UTF8Encoding Utf8 = new(false, true);
+    private static readonly UnicodeEncoding Utf16Le = new(false, false, true);
+    private static readonly UnicodeEncoding Utf16Be = new(true, false, true);
+    private static readonly UTF32Encoding Utf32Le = new(false, false, true);
+    private static readonly UTF32Encoding Utf32Be = new(true, false, true);
 
     public Task<DirectoryListing> ReadDirectoryAsync(string startPath, CancellationToken token) =>
         Task.Run(() => ReadDirectory(startPath, token), token);
@@ -63,20 +67,38 @@ public sealed class ProjectReader : IProjectReader
 
             token.ThrowIfCancellationRequested();
             var data = bytes.AsMemory(0, count);
-            // Both little-endian BOMs start with FF FE. NULs are normal in UTF-16/32.
-            var wide = data.Span is [0xFF, 0xFE, ..] or [0xFE, 0xFF, ..] or [0, 0, 0xFE, 0xFF, ..];
-            if (!wide)
+            // Both little-endian BOMs start with FF FE, so check UTF-32 before UTF-16.
+            // NULs are normal in UTF-16/32.
+            Encoding? encoding = data.Span switch
+            {
+                [0xFF, 0xFE, 0x00, 0x00, ..] => Utf32Le,
+                [0x00, 0x00, 0xFE, 0xFF, ..] => Utf32Be,
+                [0xFF, 0xFE, ..] => Utf16Le,
+                [0xFE, 0xFF, ..] => Utf16Be,
+                _ => null
+            };
+            var offset = encoding switch
+            {
+                UTF32Encoding => 4,
+                UnicodeEncoding => 2,
+                _ => 0
+            };
+            if (encoding is null)
             {
                 if (data.Span.Contains((byte)0) || !System.Text.Unicode.Utf8.IsValid(data.Span))
                     return new([], ReadError.Binary);
                 if (data.Span.StartsWith(Encoding.UTF8.Preamble))
-                    data = data[Encoding.UTF8.Preamble.Length..];
-                if (Utf8Lines.TryCreate(data, token) is { } indexed)
+                    offset = Encoding.UTF8.Preamble.Length;
+                if (Utf8Lines.TryCreate(data[offset..], token) is { } indexed)
                     return new(indexed);
+                encoding = Utf8;
             }
 
             // Decode BOM-marked UTF-16/32 and unusually long lines on the worker.
-            using var reader = new StreamReader(new MemoryStream(bytes, 0, count), Utf8, detectEncodingFromByteOrderMarks: true);
+            using var reader = new StreamReader(
+                new MemoryStream(bytes, offset, count - offset, writable: false),
+                encoding,
+                detectEncodingFromByteOrderMarks: false);
             var lines = new List<string>();
             while (reader.ReadLine() is { } line)
             {

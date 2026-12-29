@@ -18,6 +18,92 @@ def stats(values):
             samples[round((len(samples)-1) * .95)], samples[-1])] if samples else []
 
 
+ANSI_TOKEN = re.compile(r"\033\].*?(?:\007|\033\\)|\033\[([?;0-9]*)([@A-Za-z])|([^\033]+)")
+
+
+class PreviewScreen:
+    """Track ASCII preview cell columns across frames for the 293 x 69 fixture."""
+
+    def __init__(self, initial, width=293, height=69):
+        self.width = width
+        self.height = height
+        self.row = 0
+        self.col = 0
+        self.grid = [[" "] * width for _ in range(height)]
+        self.apply(initial)
+
+    def apply(self, text):
+        for match in ANSI_TOKEN.finditer(text):
+            params, command, run = match.groups()
+            if command:
+                if command in ("H", "f"):
+                    parts = params.split(";") if params else []
+                    self.row = (int(parts[0]) if parts and parts[0] else 1) - 1
+                    self.col = (int(parts[1]) if len(parts) > 1 and parts[1] else 1) - 1
+                elif command == "X" and 0 <= self.row < self.height:
+                    count = int(params) if params else 1
+                    end = min(self.width, self.col + count)
+                    if self.col < end:
+                        self.grid[self.row][max(0, self.col):end] = [" "] * (end - max(0, self.col))
+                elif command == "K" and 0 <= self.row < self.height:
+                    mode = int(params) if params else 0
+                    if mode == 0 and 0 <= self.col < self.width:
+                        self.grid[self.row][self.col:] = [" "] * (self.width - self.col)
+                    elif mode == 1 and self.col >= 0:
+                        end = min(self.width, self.col + 1)
+                        self.grid[self.row][:end] = [" "] * end
+                    elif mode == 2:
+                        self.grid[self.row] = [" "] * self.width
+                elif command == "J" and params in ("2", "3"):
+                    self.grid = [[" "] * self.width for _ in range(self.height)]
+            elif run:
+                for ch in run:
+                    if ch == "\r":
+                        self.col = 0
+                    elif ch == "\n":
+                        self.row = min(self.height - 1, self.row + 1)
+                    elif ch == "\b":
+                        self.col = max(0, self.col - 1)
+                    elif ch >= " ":
+                        if 0 <= self.row < self.height and 0 <= self.col < self.width:
+                            self.grid[self.row][self.col] = ch
+                        self.col += 1
+
+    def line(self, row, start, end):
+        return "".join(self.grid[row - 1][start - 1:end - 1])
+
+    def _row_matches(self, row, file_number, yazi, stress):
+        if yazi:
+            return self.line(row, 184, 293).startswith(f"Preview {file_number:03} line {row - 1:03} - ")
+        text = self.line(row, 62, 292)
+        if stress and file_number % 10 in (7, 8):
+            if row == 2:
+                expected = ("Binary file or unsupported encoding." if file_number % 10 == 7
+                            else "File exceeds the 2 MiB preview limit.")
+                return text.strip() == expected
+            return not text.strip()
+        return re.match(rf"\s*{row - 1}\s+Preview {file_number:03} line {row - 1:03}(?: -|\Z)", text) is not None
+
+    def matches_preview(self, file_number, yazi, stress):
+        last_row = 68 if yazi else 67
+        return all(self._row_matches(row, file_number, yazi, stress) for row in range(2, last_row + 1))
+
+    def matches_only_expected_rows(self, allowed, yazi, stress):
+        last_row = 68 if yazi else 67
+        for row in range(2, last_row + 1):
+            if not any(self._row_matches(row, number, yazi, stress) for number in allowed):
+                return False
+        return True
+
+
+def initial_output(path):
+    with path.open(encoding="utf8") as file:
+        next(file)
+        stream = "".join(s for _, kind, s in map(json.loads, file) if kind == "o")
+    begin = "\033]2;BENCH0\007"
+    return stream[:stream.index(begin)]
+
+
 def frames(path, markers):
     with path.open(encoding="utf8") as file:
         header = json.loads(next(file))
@@ -121,6 +207,8 @@ def examine(path, stress=False):
     total_bytes = frame_count = loading = 0
     extra = data.get("extra")
     recorded = []
+    screen = PreviewScreen(initial_output(path))
+    require(screen.matches_preview(1, yazi, stress), "Incomplete initial preview")
     for when, body, size in frames(path, data["markers"]):
         if extra and when >= extra[0]:
             recorded.append((when, body, size))
@@ -128,6 +216,7 @@ def examine(path, stress=False):
         total_bytes += size
         frame_count += 1
         loading += "Loading…" in body
+        screen.apply(body)
         selected = selection(body, pos, yazi)
         if selected == pos:
             # Terminal.Gui redraws the selection again when the preview finishes.
@@ -136,26 +225,14 @@ def examine(path, stress=False):
             require(pos < selected <= 146, f"Unexpected step {pos} to {selected}")
             pos = selected
             moves[pos] = when
-        text = re.search(r"Preview (\d{3}) line 001", body)
-        if text:
-            preview = int(text[1])
-            require(not stress or preview % 10 not in (7, 8), "Unexpected text in error preview")
-        elif stress and "Binary file or unsupported encoding." in body:
-            require(pos % 10 == 7, f"Unexpected binary preview at {pos}")
+        if screen.matches_preview(pos, yazi, stress):
             preview = pos
-        elif stress and "File exceeds the 2 MiB preview limit." in body:
-            require(pos % 10 == 8, f"Unexpected oversize preview at {pos}")
-            preview = pos
-        elif yazi and (partial := re.search(r"\033\[2;19[234]H(?:\033\[[;0-9]*m)*(\d+)", body)):
-            digits = partial[1]
-            preview = int(f"{preview:03}"[:-len(digits)] + digits)
-        else:
-            # A quick move may leave the last text or an existing loading message in place.
+            previews.setdefault(pos, when)
+        elif not yazi:
             selection_only = selected and "\033[2;62H" not in body
-            require(yazi or selection_only or ("Loading…" in body and pos not in previews), "Unknown Revi frame")
-            continue
-        require(preview == pos, f"Preview {preview} for selection {pos}")
-        previews.setdefault(pos, when)
+            loading_frame = "Loading…" in body and pos not in previews
+            partial = pos not in previews and screen.matches_only_expected_rows((preview, pos), yazi, stress)
+            require(selection_only or loading_frame or partial, f"Incomplete or stale preview for {pos}")
 
     require(pos == 146 and pos in previews, "Wrong final entry or missing final preview")
     require(all(i in moves for i in range(2, 27)), "Missing single steps")

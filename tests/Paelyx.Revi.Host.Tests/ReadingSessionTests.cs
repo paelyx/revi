@@ -8,9 +8,21 @@ public sealed class ReadingSessionTests
     [Theory]
     [InlineData(null, "readme.MD")]
     [InlineData("A.cs", "A.cs")]
+    [InlineData("a.cs", "A.cs")]
     public void Start_SelectsRequestedFileOrReadme(string? requested, string expected)
     {
         var data = new Builder().WithDirectory("src").WithFiles("A.cs", "readme.MD").WithRequestedFile(requested);
+        using var session = Prepare(data);
+
+        Assert.Equal(expected, session.Selected?.Name);
+    }
+
+    [Theory]
+    [InlineData("foo.cs", "foo.cs")]
+    [InlineData("Foo.cs", "Foo.cs")]
+    public void Start_WhenNamesDifferOnlyByCase_PrefersExactMatch(string requested, string expected)
+    {
+        var data = new Builder().WithFiles("Foo.cs", "foo.cs").WithRequestedFile(requested);
         using var session = Prepare(data);
 
         Assert.Equal(expected, session.Selected?.Name);

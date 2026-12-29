@@ -71,6 +71,25 @@ public sealed class ProjectReaderTests
     }
 
     [Theory]
+    [InlineData(new byte[] { 0xFF, 0xFE, 0x41, 0x00, 0x42 })]
+    [InlineData(new byte[] { 0xFE, 0xFF, 0x00, 0x41, 0x00 })]
+    [InlineData(new byte[] { 0xFF, 0xFE, 0x00, 0xD8 })]
+    [InlineData(new byte[] { 0xFE, 0xFF, 0xD8, 0x00 })]
+    [InlineData(new byte[] { 0xFF, 0xFE, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00, 0x42 })]
+    [InlineData(new byte[] { 0x00, 0x00, 0xFE, 0xFF, 0x00, 0x00, 0x00, 0x41, 0x00, 0x00 })]
+    [InlineData(new byte[] { 0xFF, 0xFE, 0x00, 0x00, 0x00, 0xD8, 0x00, 0x00 })]
+    [InlineData(new byte[] { 0x00, 0x00, 0xFE, 0xFF, 0x00, 0x11, 0x00, 0x00 })]
+    public async Task ReadFile_InvalidWideText_ReturnsBinary(byte[] bytes)
+    {
+        using var data = new Fixture().WithBytes("invalid.txt", bytes);
+
+        var preview = await _reader.ReadFileAsync(data.PathOf("invalid.txt"), CancellationToken.None);
+
+        Assert.Equal(ReadError.Binary, preview.Error);
+        Assert.Empty(preview.Lines);
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task ReadFile_PreservesUtf8LineBoundariesAndSnapshotAfterTheFileChanges(bool bom)
@@ -160,6 +179,14 @@ public sealed class ProjectReaderTests
         {
             var path = PathOf(name);
             File.WriteAllText(path, content, encoding ?? new UTF8Encoding(false));
+            _entries.Add(new(name, path, false));
+            return this;
+        }
+
+        public Fixture WithBytes(string name, byte[] content)
+        {
+            var path = PathOf(name);
+            File.WriteAllBytes(path, content);
             _entries.Add(new(name, path, false));
             return this;
         }

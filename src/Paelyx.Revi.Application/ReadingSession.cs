@@ -86,18 +86,22 @@ public sealed class ReadingSession : IDisposable
 
     private int FindInitialFile(string? requested)
     {
+        var target = requested ?? "README.md";
         var first = -1;
+        var ignoreCase = -1;
         for (var i = 0; i < Entries.Count; i++)
         {
             var entry = Entries[i];
             if (entry.IsDirectory)
                 continue;
-            if (entry.Name.Equals(requested ?? "README.md", StringComparison.OrdinalIgnoreCase))
+            if (entry.Name.Equals(target, StringComparison.Ordinal))
                 return i;
+            if (ignoreCase < 0 && entry.Name.Equals(target, StringComparison.OrdinalIgnoreCase))
+                ignoreCase = i;
             if (first < 0)
                 first = i;
         }
-        return requested is null ? first : -1;
+        return ignoreCase >= 0 ? ignoreCase : requested is null ? first : -1;
     }
 
     private void Select(int index)
