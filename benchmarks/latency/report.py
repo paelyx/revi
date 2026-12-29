@@ -1,0 +1,156 @@
+"""Parse WezTerm recordings of the 293 x 69 Revi fixture."""
+from collections import defaultdict
+import json
+from pathlib import Path
+import re
+import statistics
+import sys
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def stats(values):
+    samples = sorted(values)
+    return [round(x, 3) for x in (statistics.median(samples),
+            samples[round((len(samples)-1) * .95)], samples[-1])] if samples else []
+
+
+def frames(path, markers):
+    with path.open(encoding="utf8") as file:
+        header = json.loads(next(file))
+        require((header["width"], header["height"]) == (293, 69), "Unexpected terminal size")
+        output = [(t, s) for t, kind, s in map(json.loads, file) if kind == "o"]
+    stream = "".join(s for _, s in output)
+    begin, end = [f"\033]2;BENCH{i}\007" for i in range(2)]
+    require(stream.count(begin) == stream.count(end) == 1, "Missing or duplicate marker")
+    start = stream.index(begin) + len(begin)
+    stop = stream.index(end)
+    require("entry-001.txt" in stream[:start] and "Preview 001" in stream[:start], "Incomplete initial render")
+    # Terminal.Gui ends each render by hiding the cursor. Synchronized writers end with DECRST 2026.
+    delimiter = "\033[?2026l" if "\033[?2026l" in stream[start:stop] else "\033[?25l"
+    offset = 0
+    chunks = []
+    for stamp, text in output:
+        last = offset + len(text)
+        if offset < start <= last:
+            t0 = stamp
+        if offset <= stop < last:
+            t1 = stamp
+        if last > start and offset < stop:
+            chunks.append((stamp, text[max(0, start-offset):stop-offset]))
+        offset = last
+    a, b = markers
+    require(abs((t1 - t0) - (b - a)) < .00025, "Clock drift >= 0.25 ms, rerun the series")
+    pending = ""
+    for stamp, chunk in chunks:
+        pending += chunk
+        while delimiter in pending:
+            body, _, pending = pending.partition(delimiter)
+            yield a + (stamp - t0) * (b - a) / (t1 - t0), body, len((body + delimiter).encode())
+    require(re.fullmatch(r"(?:\033\[\d+;\d+H)*", pending), "Incomplete frame")
+
+
+def selection(body, previous, yazi):
+    if yazi:
+        # Yazi may replace just the changed suffix of the selected name in the status bar.
+        match = re.findall(r"\033\[69;(?:19|20|21)H(?:\033\[[;0-9]*m)*(\d+)", body)
+        require(len(match) == int("\033[7m" in body), "Ambiguous Yazi movement")
+        if not match:
+            return None
+        digits, = match
+        pos = int(f"{previous:03}"[:-len(digits)] + digits)
+        names = re.findall(r"\033\[7m[^\033]*entry-(\d+)", body)
+        require(not names or list(map(int, names)) == [pos], "Counter disagrees with selection")
+        return pos
+    names = re.findall(r"\033\[48;2;200;192;147m   entry-(\d+)\.txt", body)
+    require(len(names) <= 1, "Ambiguous Revi selection")
+    return int(names[0]) if names else None
+
+
+def cpu(samples):
+    (start, a, _), (end, b, _) = samples
+    return 100 * (b - a) / (end - start)
+
+
+def examine(path, stress=False):
+    data = json.loads(path.with_suffix(".json").read_text())
+    keys = data["keys"]
+    require(data["exit"] == 0 and len(keys) == 145, "Bad exit or incomplete input")
+    yazi = path.name.startswith("yazi")
+    moves, previews = {}, {}
+    pos = preview = 1
+    total_bytes = 0
+    for when, body, size in frames(path, data["markers"]):
+        total_bytes += size
+        selected = selection(body, pos, yazi)
+        if selected == pos:
+            # Terminal.Gui redraws the selection again when the preview finishes.
+            require(not yazi and pos not in previews and "Loading" not in body, "Duplicate movement")
+        if selected is not None and selected != pos:
+            require(pos < selected <= 146, f"Unexpected step {pos} to {selected}")
+            pos = selected
+            moves[pos] = when
+        text = re.search(r"Preview (\d{3}) line 001", body)
+        if text:
+            preview = int(text[1])
+            require(not stress or preview % 10 not in (7, 8), "Unexpected text in error preview")
+        elif stress and "Binary file or unsupported encoding." in body:
+            require(pos % 10 == 7, f"Unexpected binary preview at {pos}")
+            preview = pos
+        elif stress and "File exceeds the 2 MiB preview limit." in body:
+            require(pos % 10 == 8, f"Unexpected oversize preview at {pos}")
+            preview = pos
+        elif yazi and (partial := re.search(r"\033\[2;19[234]H(?:\033\[[;0-9]*m)*(\d+)", body)):
+            digits = partial[1]
+            preview = int(f"{preview:03}"[:-len(digits)] + digits)
+        else:
+            require(yazi or (selected and "Loading" in body), "Unknown Revi frame")
+            continue
+        require(preview == pos, f"Preview {preview} for selection {pos}")
+        previews.setdefault(pos, when)
+
+    require(pos == 146 and pos in previews, "Wrong final entry or missing final preview")
+    require(all(i in moves for i in range(2, 27)), "Missing single steps")
+    latency = {i: (t - keys[i-2]) * 1000 for i, t in moves.items()}
+    content = {i: (t - keys[i-2]) * 1000 for i, t in previews.items()}
+    require(min(latency.values()) >= 0, "Output before input")
+    repeats = [t for i, t in moves.items() if i > 26]
+    metrics = dict(first=[latency[2]], single=[latency[i] for i in range(3, 27)],
+                   repeat=[v for i, v in latency.items() if i > 26],
+                   interval=[(b-a)*1000 for a, b in zip(repeats, repeats[1:])],
+                   preview=list(content.values()), final_preview=[content[146]],
+                   busy_cpu=[cpu(data["busy"])], idle_cpu=[cpu(data["steady"])],
+                   read_bytes=[data["busy"][1][2] - data["busy"][0][2]], output_bytes=[total_bytes])
+    if not yazi:
+        metrics["move"] = [v for i, v in latency.items() if 26 < i <= 66]
+        metrics["scroll"] = [v for i, v in latency.items() if i > 66]
+    if "peak_bytes" in data:
+        metrics["peak_mib"] = [data["peak_bytes"] / 2**20]
+        metrics["settled_mib"] = [data["settled_bytes"] / 2**20]
+    result = dict(repeats=len(repeats), latency=latency, preview=content, metrics={k: stats(v) for k, v in metrics.items()})
+    path.with_suffix(".results.json").write_text(json.dumps(result, indent=2))
+    print(path.stem, f"{len(repeats)}/120 repeats, {len(content)}/145 previews", result["metrics"])
+    return metrics
+
+
+def report(folder):
+    versions = json.loads((folder / "versions.json").read_text())
+    totals = defaultdict(lambda: defaultdict(list))
+    missing = []
+    for i, app in enumerate(versions["runs"], 1):
+        metrics = examine(folder / f"{app}-{i}.cast", versions.get("stress", False))
+        if app == "revi" and len(metrics["repeat"]) != 120:
+            missing.append(i)
+        for key, values in metrics.items():
+            totals[app][key].extend(values)
+    for app, series in totals.items():
+        print(app, {key: stats(values) for key, values in series.items()})
+    require(not missing, f"Missing visible Revi steps in runs {missing}")
+
+
+if __name__ == "__main__":
+    for directory in sys.argv[1:]:
+        report(Path(directory))

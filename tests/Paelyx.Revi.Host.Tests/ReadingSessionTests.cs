@@ -36,6 +36,24 @@ public sealed class ReadingSessionTests
     }
 
     [Fact]
+    public void PendingRead_FollowsOnlyTheCurrentRequestUntilItsResultIsApplied()
+    {
+        var data = new Builder().WithFiles("A.cs", "B.cs");
+        using var session = Prepare(data);
+        Assert.Same(data.Reads[0].Source.Task, session.PendingRead);
+
+        session.MoveFile(1);
+        session.UpdateReads();
+        data.Reads[0].Source.SetResult(new([], ReadError.NotFound));
+        session.UpdateReads();
+
+        Assert.Same(data.Reads[1].Source.Task, session.PendingRead);
+        data.Reads[1].Source.SetResult(new(["current"]));
+        session.UpdateReads();
+        Assert.Null(session.PendingRead);
+    }
+
+    [Fact]
     public void MoveFile_MultipleMovesBeforeNextUpdate_SkipsIntermediateFiles()
     {
         var data = new Builder().WithFiles("A.cs", "B.cs", "C.cs");

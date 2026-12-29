@@ -1,16 +1,13 @@
-using Terminal.Gui.Drawing;
-using Attribute = Terminal.Gui.Drawing.Attribute;
-
 namespace Paelyx.Revi.Terminal;
 
 internal static class TerminalTheme
 {
-    private static readonly Color Background = new(0x18, 0x16, 0x16);
-    public static readonly Attribute Frame = new(new Color(0x46, 0x44, 0x51), Background);
-    public static readonly Attribute Title = new(new Color(0xA8, 0xAC, 0xBC), Background);
-    public static readonly Attribute Text = new(new Color(0xE0, 0xE0, 0xE8), Background);
-    public static readonly Attribute Cursor = new(Background, new Color(0xC8, 0xC0, 0x93));
-    public static readonly Attribute Directory = new(new Color(0xD6, 0xC9, 0x90), Background);
-    public static readonly Attribute Muted = new(new Color(0x92, 0x96, 0xA6), Background);
-    public static readonly Attribute Error = new(new Color(0xE4, 0x68, 0x76), Background);
+    public const string Background = "\e[48;2;24;22;22m";
+    public const string Frame = "\e[38;2;70;68;81m";
+    public const string Title = "\e[38;2;168;172;188m";
+    public const string Text = "\e[38;2;224;224;232m";
+    public const string Cursor = "\e[38;2;24;22;22m\e[48;2;200;192;147m";
+    public const string Directory = "\e[38;2;214;201;144m";
+    public const string Muted = "\e[38;2;146;150;166m";
+    public const string Error = "\e[38;2;228;104;118m";
 }

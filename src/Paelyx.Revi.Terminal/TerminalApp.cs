@@ -1,7 +1,4 @@
 using Paelyx.Revi.Application;
-using Terminal.Gui.Drivers;
-using Terminal.Gui.Input;
-using GuiApplication = Terminal.Gui.App.Application;
 
 namespace Paelyx.Revi.Terminal;
 
@@ -10,47 +7,25 @@ public static class TerminalApp
     public static void Run(ReadingSession session)
     {
         ArgumentNullException.ThrowIfNull(session);
-        using var app = GuiApplication.Create();
-        app.AnsiStartupGate = new();
-        app.Init(DriverRegistry.Names.ANSI);
-        if (app.Driver is { SupportsTrueColor: true } driver)
-            driver.Force16Colors = false;
-
-        using var window = new MainWindow(session);
-        app.Keyboard.KeyBindings.Clear();
-        app.Keyboard.KeyDown += (_, key) =>
+        using var console = new WindowsConsole();
+        var window = new MainWindow(session);
+        while (true)
         {
-            if (key == Key.Q.WithCtrl)
-                app.RequestStop();
-            else if (key == Key.CursorUp || key == Key.CursorDown)
+            while (Console.KeyAvailable)
             {
-                if (session.MoveFile(key == Key.CursorUp ? -1 : 1))
-                    window.SetNeedsDraw();
+                var key = Console.ReadKey(intercept: true);
+                if (key is { Key: ConsoleKey.Q, Modifiers: ConsoleModifiers.Control })
+                    return;
+                if (key.Modifiers == 0)
+                    window.Handle(key.Key);
             }
-            else if (key == Key.PageUp || key == Key.PageDown)
-            {
-                session.Scroll(key == Key.PageUp ? -window.Rows : window.Rows, window.Rows);
-                window.SetNeedsDraw();
-            }
-            else if (key == Key.CursorLeft || key == Key.CursorRight)
-            {
-                if (key == Key.CursorLeft || window.CanScrollRight)
-                {
-                    session.ScrollHorizontally(key == Key.CursorLeft ? -8 : 8);
-                    window.SetNeedsDraw();
-                }
-            }
-            else
-                return;
 
-            key.Handled = true;
-        };
+            session.UpdateReads();
+            var frame = window.Render(Console.WindowWidth, Console.WindowHeight);
+            if (frame.Length > 0)
+                Console.Write(frame);
 
-        app.Iteration += (_, _) =>
-        {
-            if (session.UpdateReads())
-                window.SetNeedsDraw();
-        };
-        app.Run(window);
+            console.Wait(session.PendingRead);
+        }
     }
 }

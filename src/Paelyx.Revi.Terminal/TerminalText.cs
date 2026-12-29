@@ -1,6 +1,6 @@
 using System.Globalization;
 using System.Text;
-using Terminal.Gui.Text;
+using Wcwidth;
 
 namespace Paelyx.Revi.Terminal;
 
@@ -34,7 +34,7 @@ internal static class TerminalText
             else if (char.IsControl(element[0]))
                 element = "�";
 
-            var size = element.GetColumns();
+            var size = UnicodeCalculator.GetWidth(element);
             columns += size;
             if (columns <= offset)
                 continue;

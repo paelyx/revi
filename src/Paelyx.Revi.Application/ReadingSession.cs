@@ -17,6 +17,7 @@ public sealed class ReadingSession : IDisposable
 
     public string Root { get; private set; }
     public bool IsLoadingDirectory => _directory is not null;
+    public Task? PendingRead => (Task?)_directory ?? _preview;
     public ReadError? DirectoryError { get; private set; }
     public IReadOnlyList<ProjectEntry> Entries { get; private set; } = [];
     public int SelectedIndex { get; private set; } = -1;

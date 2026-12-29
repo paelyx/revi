@@ -29,6 +29,8 @@ Only the top level is shown. Pass a subdirectory or a file to open it directly.
 Previews support UTF-8 and BOM-marked Unicode text up to 2 MiB.
 Binary files, unsupported encodings and larger files show a message.
 
+See the [WezTerm benchmark](benchmarks/latency/README.md) to compare navigation and preview latency across Revi builds and Yazi.
+
 ## Continuous integration
 
 [CI](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, and manual dispatches. After the Release build and static analysis, the unit and integration suites run in parallel on Windows. To run either suite locally, use the corresponding command.
