@@ -5,8 +5,11 @@ namespace Paelyx.Revi.IntegrationTests;
 
 public sealed class HostStartupTests
 {
-    [Fact]
-    public async Task StartWithoutArguments_PrintsBannerAndExitsSuccessfully()
+    [Theory]
+    [InlineData(0, "Usage: revi [directory|file]", "--help")]
+    [InlineData(1, "Revi requires an interactive terminal.")]
+    [InlineData(2, "Usage: revi [directory|file]", "file1", "file2")]
+    public async Task StartWithRedirectedOutput_ExitsWithoutEnteringTerminal(int expectedCode, string message, params string[] args)
     {
         var startInfo = new ProcessStartInfo("dotnet")
         {
@@ -15,6 +18,9 @@ public sealed class HostStartupTests
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
+
+        foreach (var argument in args)
+            startInfo.ArgumentList.Add(argument);
 
         using var host = Process.Start(startInfo)!;
         var output = host.StandardOutput.ReadToEndAsync();
@@ -29,7 +35,10 @@ public sealed class HostStartupTests
                 host.Kill(entireProcessTree: true);
         }
 
-        Assert.True(host.ExitCode == 0, await error);
-        Assert.Equal("Revi - Terminal code reader", (await output).TrimEnd());
+        Assert.Equal(expectedCode, host.ExitCode);
+        var stdout = await output;
+        var stderr = await error;
+        Assert.StartsWith(message, expectedCode == 0 ? stdout : stderr);
+        Assert.Empty(expectedCode == 0 ? stderr : stdout);
     }
 }

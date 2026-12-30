@@ -1,7 +1,10 @@
 <Solution>
   <Folder Name="/src/">
     <File Path="src/Directory.Build.props" />
+    <Project Path="src/Paelyx.Revi.Application/Paelyx.Revi.Application.csproj" />
+    <Project Path="src/Paelyx.Revi.FileSystem/Paelyx.Revi.FileSystem.csproj" />
     <Project Path="src/Paelyx.Revi.Host/Paelyx.Revi.Host.csproj" />
+    <Project Path="src/Paelyx.Revi.Terminal/Paelyx.Revi.Terminal.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <File Path="tests/Directory.Build.props" />

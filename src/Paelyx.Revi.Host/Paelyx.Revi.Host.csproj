@@ -5,6 +5,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../Paelyx.Revi.Application/Paelyx.Revi.Application.csproj" />
+    <ProjectReference Include="../Paelyx.Revi.FileSystem/Paelyx.Revi.FileSystem.csproj" />
+    <ProjectReference Include="../Paelyx.Revi.Terminal/Paelyx.Revi.Terminal.csproj" />
     <InternalsVisibleTo Include="Paelyx.Revi.Host.Tests" />
   </ItemGroup>
 

@@ -2,6 +2,10 @@
 
 Revi is a lightweight terminal code reader for Windows, PowerShell 7 and WezTerm. The MVP is read-only. Keep project files, the Git index, working tree and history unchanged when browsing.
 
+## Before every task
+
+When the local, Git-ignored `.ai/docs/` directory is available, list it recursively and read every Markdown file in full before planning, editing or reviewing. Start with `.ai/docs/AGENTS.md`.
+
 ## Before making changes
 
 Read `README.md`, `Paelyx.Revi.slnx` and the relevant project files. When available, consult the local `.ai/mvp/Revi-MVP.md` and the brief for the current task. Keep local planning files out of Git.
@@ -21,7 +25,9 @@ Each adapter references only `Application` among Revi projects. Keep shared buil
 
 Use English for UI messages and preserve paths and user input verbatim. Keep navigation responsive during reads, highlighting and Git queries. Ignore stale preview results, including errors, even when the user returns to the same file.
 
-For interactive changes, check keyboard navigation and cursor restoration in WezTerm. For preview changes, compare responsiveness using the MVP scenarios.
+For interactive changes, check keyboard navigation and cursor restoration in WezTerm.
+
+For any change that can affect input, navigation, rendering or preview latency, follow the [responsiveness regression check](benchmarks/latency/README.md#checking-for-regressions). Save a Release baseline before editing, compare both builds in the same WezTerm series, and report the measurements and recording directory. Include the stress run for preview changes and measure affected interactions outside the benchmark separately. Fix reproducible slowdowns, missing steps and stale previews before marking the task complete.
 
 ## Verification
 

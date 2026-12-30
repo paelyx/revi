@@ -1,0 +1,282 @@
+"""Parse WezTerm recordings of the 293 x 69 Revi fixture."""
+from collections import defaultdict
+import json
+from pathlib import Path
+import re
+import statistics
+import sys
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def stats(values):
+    samples = sorted(values)
+    return [round(x, 3) for x in (statistics.median(samples),
+            samples[round((len(samples)-1) * .95)], samples[-1])] if samples else []
+
+
+ANSI_TOKEN = re.compile(r"\033\].*?(?:\007|\033\\)|\033\[([?;0-9]*)([@A-Za-z])|([^\033]+)")
+
+
+class PreviewScreen:
+    """Track ASCII preview cell columns across frames for the 293 x 69 fixture."""
+
+    def __init__(self, initial, width=293, height=69):
+        self.width = width
+        self.height = height
+        self.row = 0
+        self.col = 0
+        self.grid = [[" "] * width for _ in range(height)]
+        self.apply(initial)
+
+    def apply(self, text):
+        for match in ANSI_TOKEN.finditer(text):
+            params, command, run = match.groups()
+            if command:
+                if command in ("H", "f"):
+                    parts = params.split(";") if params else []
+                    self.row = (int(parts[0]) if parts and parts[0] else 1) - 1
+                    self.col = (int(parts[1]) if len(parts) > 1 and parts[1] else 1) - 1
+                elif command == "X" and 0 <= self.row < self.height:
+                    count = int(params) if params else 1
+                    end = min(self.width, self.col + count)
+                    if self.col < end:
+                        self.grid[self.row][max(0, self.col):end] = [" "] * (end - max(0, self.col))
+                elif command == "K" and 0 <= self.row < self.height:
+                    mode = int(params) if params else 0
+                    if mode == 0 and 0 <= self.col < self.width:
+                        self.grid[self.row][self.col:] = [" "] * (self.width - self.col)
+                    elif mode == 1 and self.col >= 0:
+                        end = min(self.width, self.col + 1)
+                        self.grid[self.row][:end] = [" "] * end
+                    elif mode == 2:
+                        self.grid[self.row] = [" "] * self.width
+                elif command == "J" and params in ("2", "3"):
+                    self.grid = [[" "] * self.width for _ in range(self.height)]
+            elif run:
+                for ch in run:
+                    if ch == "\r":
+                        self.col = 0
+                    elif ch == "\n":
+                        self.row = min(self.height - 1, self.row + 1)
+                    elif ch == "\b":
+                        self.col = max(0, self.col - 1)
+                    elif ch >= " ":
+                        if 0 <= self.row < self.height and 0 <= self.col < self.width:
+                            self.grid[self.row][self.col] = ch
+                        self.col += 1
+
+    def line(self, row, start, end):
+        return "".join(self.grid[row - 1][start - 1:end - 1])
+
+    def _row_matches(self, row, file_number, yazi, stress):
+        if yazi:
+            return self.line(row, 184, 293).startswith(f"Preview {file_number:03} line {row - 1:03} - ")
+        text = self.line(row, 62, 292)
+        if stress and file_number % 10 in (7, 8):
+            if row == 2:
+                expected = ("Binary file or unsupported encoding." if file_number % 10 == 7
+                            else "File exceeds the 2 MiB preview limit.")
+                return text.strip() == expected
+            return not text.strip()
+        return re.match(rf"\s*{row - 1}\s+Preview {file_number:03} line {row - 1:03}(?: -|\Z)", text) is not None
+
+    def matches_preview(self, file_number, yazi, stress):
+        last_row = 68 if yazi else 67
+        return all(self._row_matches(row, file_number, yazi, stress) for row in range(2, last_row + 1))
+
+    def matches_only_expected_rows(self, allowed, yazi, stress):
+        last_row = 68 if yazi else 67
+        for row in range(2, last_row + 1):
+            if not any(self._row_matches(row, number, yazi, stress) for number in allowed):
+                return False
+        return True
+
+
+def initial_output(path):
+    with path.open(encoding="utf8") as file:
+        next(file)
+        stream = "".join(s for _, kind, s in map(json.loads, file) if kind == "o")
+    begin = "\033]2;BENCH0\007"
+    return stream[:stream.index(begin)]
+
+
+def frames(path, markers):
+    with path.open(encoding="utf8") as file:
+        header = json.loads(next(file))
+        require((header["width"], header["height"]) == (293, 69), "Unexpected terminal size")
+        output = [(t, s) for t, kind, s in map(json.loads, file) if kind == "o"]
+    stream = "".join(s for _, s in output)
+    begin, end = [f"\033]2;BENCH{i}\007" for i in range(2)]
+    require(stream.count(begin) == stream.count(end) == 1, "Missing or duplicate marker")
+    start = stream.index(begin) + len(begin)
+    stop = stream.index(end)
+    require("entry-001.txt" in stream[:start] and "Preview 001" in stream[:start], "Incomplete initial render")
+    # Terminal.Gui ends each render by hiding the cursor. Synchronized writers end with DECRST 2026.
+    delimiter = "\033[?2026l" if "\033[?2026l" in stream[start:stop] else "\033[?25l"
+    offset = 0
+    chunks = []
+    for stamp, text in output:
+        last = offset + len(text)
+        if offset < start <= last:
+            t0 = stamp
+        if offset <= stop < last:
+            t1 = stamp
+        if last > start and offset < stop:
+            chunks.append((stamp, text[max(0, start-offset):stop-offset]))
+        offset = last
+    a, b = markers
+    require(abs((t1 - t0) - (b - a)) < .00025, "Clock drift >= 0.25 ms, rerun the series")
+    pending = ""
+    for stamp, chunk in chunks:
+        pending += chunk
+        while delimiter in pending:
+            body, _, pending = pending.partition(delimiter)
+            yield a + (stamp - t0) * (b - a) / (t1 - t0), body, len((body + delimiter).encode())
+    require(re.fullmatch(r"(?:\033\[\d+;\d+H)*", pending), "Incomplete frame")
+
+
+def selection(body, previous, yazi):
+    if yazi:
+        # Yazi may replace just the changed suffix of the selected name in the status bar.
+        match = re.findall(r"\033\[69;(?:19|20|21)H(?:\033\[[;0-9]*m)*(\d+)", body)
+        require(len(match) == int("\033[7m" in body), "Ambiguous Yazi movement")
+        if not match:
+            return None
+        digits, = match
+        pos = int(f"{previous:03}"[:-len(digits)] + digits)
+        names = re.findall(r"\033\[7m[^\033]*entry-(\d+)", body)
+        require(not names or list(map(int, names)) == [pos], "Counter disagrees with selection")
+        return pos
+    names = re.findall(r"\033\[48;2;200;192;147m   entry-(\d+)\.txt", body)
+    require(len(names) <= 1, "Ambiguous Revi selection")
+    return int(names[0]) if names else None
+
+
+def cpu(samples):
+    (start, a, _), (end, b, _) = samples
+    return 100 * (b - a) / (end - start)
+
+
+def extra_metrics(keys, recorded):
+    require(len(keys) == 80, "Incomplete Unicode input")
+    metrics = defaultdict(list)
+    pos = 146
+    preview = 146
+    page = 0
+    expected = ("Preview 086 line 035", "086 line 035", "Preview 086 line 035", "Preview 086 line 001")
+    for when, body, size in recorded:
+        selected = selection(body, pos, False)
+        if selected is not None:
+            require(selected == pos - 1 and selected >= 86, f"Unexpected Up movement to {selected}")
+            pos = selected
+            metrics["up"].append((when - keys[145-pos]) * 1000)
+            metrics["up_bytes"].append(size)
+        if when < keys[60]:
+            match = re.search(r"Preview (\d{3}) line 001", body)
+            if match:
+                require(int(match[1]) == pos == preview - 1, "Missing or stale preview after Up")
+                preview = pos
+                metrics["up_preview"].append((when - keys[145-pos]) * 1000)
+            else:
+                require(selected or "Loading" in body, "Unknown Up frame")
+            continue
+
+        # With 100 lines and 66 rows the last page starts on line 35.
+        # Right shifts exactly eight columns, hiding the "Preview " prefix.
+        first = re.search(r"(?:Preview )?\d{3} line \d{3}", body)
+        require(page < 20 and first and first[0] == expected[page % 4] and "👩‍💻" in body, "Unexpected page or pan")
+        action = "page" if page % 4 in (0, 3) else "pan"
+        metrics[action].append((when - keys[60+page]) * 1000)
+        page += 1
+    require(pos == 86 and page == 20 and len(metrics["up_preview"]) == 60, "Incomplete Unicode run")
+    require(all(min(samples) >= 0 for samples in metrics.values()), "Output before input")
+    return metrics
+
+
+def examine(path, stress=False):
+    data = json.loads(path.with_suffix(".json").read_text())
+    keys = data["keys"]
+    require(data["exit"] == 0 and len(keys) == 145, "Bad exit or incomplete input")
+    yazi = path.name.startswith("yazi")
+    moves, previews = {}, {}
+    pos = preview = 1
+    total_bytes = frame_count = loading = 0
+    extra = data.get("extra")
+    recorded = []
+    screen = PreviewScreen(initial_output(path))
+    require(screen.matches_preview(1, yazi, stress), "Incomplete initial preview")
+    for when, body, size in frames(path, data["markers"]):
+        if extra and when >= extra[0]:
+            recorded.append((when, body, size))
+            continue
+        total_bytes += size
+        frame_count += 1
+        loading += "Loading…" in body
+        screen.apply(body)
+        selected = selection(body, pos, yazi)
+        if selected == pos:
+            # Terminal.Gui redraws the selection again when the preview finishes.
+            require(not yazi and pos not in previews and "Loading" not in body, "Duplicate movement")
+        if selected is not None and selected != pos:
+            require(pos < selected <= 146, f"Unexpected step {pos} to {selected}")
+            pos = selected
+            moves[pos] = when
+        if screen.matches_preview(pos, yazi, stress):
+            preview = pos
+            previews.setdefault(pos, when)
+        elif not yazi:
+            selection_only = selected and "\033[2;62H" not in body
+            loading_frame = "Loading…" in body and pos not in previews
+            partial = pos not in previews and screen.matches_only_expected_rows((preview, pos), yazi, stress)
+            require(selection_only or loading_frame or partial, f"Incomplete or stale preview for {pos}")
+
+    require(pos == 146 and pos in previews, "Wrong final entry or missing final preview")
+    require(all(i in moves for i in range(2, 27)), "Missing single steps")
+    latency = {i: (t - keys[i-2]) * 1000 for i, t in moves.items()}
+    content = {i: (t - keys[i-2]) * 1000 for i, t in previews.items()}
+    require(min(latency.values()) >= 0, "Output before input")
+    repeats = [t for i, t in moves.items() if i > 26]
+    metrics = dict(first=[latency[2]], single=[latency[i] for i in range(3, 27)],
+                   repeat=[v for i, v in latency.items() if i > 26],
+                   interval=[(b-a)*1000 for a, b in zip(repeats, repeats[1:])],
+                   preview=list(content.values()), final_preview=[content[146]],
+                   busy_cpu=[cpu(data["busy"])], idle_cpu=[cpu(data["steady"])],
+                   read_bytes=[data["busy"][1][2] - data["busy"][0][2]], output_bytes=[total_bytes])
+    if not yazi:
+        metrics["frames"] = [frame_count]
+        metrics["loading"] = [loading]
+        metrics["move"] = [v for i, v in latency.items() if 26 < i <= 66]
+        metrics["scroll"] = [v for i, v in latency.items() if i > 66]
+    if extra:
+        metrics.update(extra_metrics(extra, recorded))
+    if "peak_bytes" in data:
+        metrics["peak_mib"] = [data["peak_bytes"] / 2**20]
+        metrics["settled_mib"] = [data["settled_bytes"] / 2**20]
+    result = dict(repeats=len(repeats), latency=latency, preview=content, metrics={k: stats(v) for k, v in metrics.items()})
+    path.with_suffix(".results.json").write_text(json.dumps(result, indent=2))
+    print(path.stem, f"{len(repeats)}/120 repeats, {len(content)}/145 previews", result["metrics"])
+    return metrics
+
+
+def report(folder):
+    versions = json.loads((folder / "versions.json").read_text())
+    totals = defaultdict(lambda: defaultdict(list))
+    missing = []
+    for i, app in enumerate(versions["runs"], 1):
+        metrics = examine(folder / f"{app}-{i}.cast", versions.get("stress", False))
+        if app == "revi" and len(metrics["repeat"]) != 120:
+            missing.append(i)
+        for key, values in metrics.items():
+            totals[app][key].extend(values)
+    for app, series in totals.items():
+        print(app, {key: stats(values) for key, values in series.items()})
+    require(not missing, f"Missing visible Revi steps in runs {missing}")
+
+
+if __name__ == "__main__":
+    for directory in sys.argv[1:]:
+        report(Path(directory))

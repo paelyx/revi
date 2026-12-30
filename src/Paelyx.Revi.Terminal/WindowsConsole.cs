@@ -1,0 +1,127 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace Paelyx.Revi.Terminal;
+
+internal sealed class WindowsConsole : IDisposable
+{
+    private const int WindowInput = 0x08;
+    private const int MouseInput = 0x10;
+    private const int ProcessedInput = 0x01;
+    private const int VirtualTerminalInput = 0x200;
+    private const int ProcessedOutput = 0x01;
+    private const int VirtualTerminalProcessing = 0x04;
+
+    private readonly nint _input = GetStdHandle(-10);
+    private readonly nint _output = GetStdHandle(-11);
+    private readonly int _inputMode;
+    private readonly int _outputMode;
+    private readonly InputHandle _ready;
+    private readonly AutoResetEvent _readReady;
+    private readonly WaitHandle[] _signals;
+    private Task? _observed;
+    private readonly string _title = OperatingSystem.IsWindows() ? Console.Title : "";
+    private bool _entered;
+
+    public WindowsConsole()
+    {
+        if (!GetConsoleMode(_input, out _inputMode) || !GetConsoleMode(_output, out _outputMode))
+            throw new Win32Exception();
+
+        _ready = new InputHandle(_input);
+        _readReady = new AutoResetEvent(false);
+        _signals = [_ready, _readReady];
+        try
+        {
+            if (!SetConsoleMode(_input, (_inputMode | WindowInput) & ~(ProcessedInput | MouseInput | VirtualTerminalInput))
+                || !SetConsoleMode(_output, _outputMode | ProcessedOutput | VirtualTerminalProcessing))
+                throw new Win32Exception();
+
+            Write("\e[?1049h\e[?25l");
+            _entered = true;
+            Console.Title = "Revi";
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public void Write(string frame)
+    {
+        // Bypass Console.Out's small text buffer. Normally the entire frame fits in one write.
+        while (frame.Length > 0)
+        {
+            if (!WriteConsoleW(_output, frame, frame.Length, out var written, 0))
+                throw new Win32Exception();
+            if (written == 0)
+                throw new IOException("Console write made no progress.");
+            frame = frame[written..];
+        }
+    }
+
+    public void Wait(Task? read, int timeout)
+    {
+        // Use one signal for the session instead of materializing a kernel handle
+        // for each Task. Only ReadingSession can apply a result after a wakeup.
+        if (read != _observed)
+        {
+            _observed = read;
+            read?.ConfigureAwait(false).GetAwaiter().OnCompleted(Wake);
+        }
+
+        WaitHandle.WaitAny(_signals, timeout);
+    }
+
+    private void Wake()
+    {
+        // An abandoned read may complete after the console has been closed.
+        lock (_readReady)
+        {
+            if (_entered)
+                _readReady.Set();
+        }
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (_entered)
+            {
+                Write("\e[?2026l\e[0m\e[?1049l\e[?25h");
+                Console.Title = _title;
+            }
+        }
+        finally
+        {
+            SetConsoleMode(_input, _inputMode);
+            SetConsoleMode(_output, _outputMode);
+            _ready.Dispose();
+            lock (_readReady)
+            {
+                _entered = false;
+                _readReady.Dispose();
+            }
+        }
+    }
+
+    private sealed class InputHandle : WaitHandle
+    {
+        public InputHandle(nint handle) => SafeWaitHandle = new SafeWaitHandle(handle, ownsHandle: false);
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint GetStdHandle(int standardHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetConsoleMode(nint handle, out int mode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetConsoleMode(nint handle, int mode);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool WriteConsoleW(nint handle, string text, int length, out int written, nint reserved);
+}
