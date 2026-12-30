@@ -2,6 +2,10 @@
 
 Revi is a lightweight terminal code reader for Windows, PowerShell 7 and WezTerm. The MVP is read-only. Keep project files, the Git index, working tree and history unchanged when browsing.
 
+## Before every task
+
+When the local, Git-ignored `.ai/docs/` directory is available, list it recursively and read every Markdown file in full before planning, editing or reviewing. Start with `.ai/docs/AGENTS.md`.
+
 ## Before making changes
 
 Read `README.md`, `Paelyx.Revi.slnx` and the relevant project files. When available, consult the local `.ai/mvp/Revi-MVP.md` and the brief for the current task. Keep local planning files out of Git.
