@@ -248,6 +248,7 @@ def examine_manual(path, data, stress):
     move_idx = 0
     expected_pos = 146
     expected_preview = 1
+    stress_move_seen = set()
     unicode_frames = []
     unicode_start = up_keys[0] if up_keys else float("inf")
     for when, body, size in post_frames:
@@ -262,10 +263,17 @@ def examine_manual(path, data, stress):
             trig_done = triggers[trigger_idx]
             require(trig_done["file"] in space_latencies, f"Missing Space preview for file {trig_done['file']}")
             trigger_idx += 1
+            if stress_moves and trigger_idx - 1 < len(stress_moves):
+                target = stress_moves[trigger_idx - 1]["file"]
+                require(target in stress_move_seen, f"Missing selection move to file {target} before Space")
         while move_idx < len(stress_moves) and when >= stress_moves[move_idx]["stamp"]:
             expected_preview = triggers[move_idx]["file"]
             require(expected_preview in space_latencies, f"Moved before Space preview completed for file {expected_preview}")
             move_idx += 1
+        if move_idx > 0:
+            target = stress_moves[move_idx - 1]["file"]
+            if target not in stress_move_seen and selected == target and when < triggers[move_idx]["stamp"]:
+                stress_move_seen.add(target)
         trig = triggers[trigger_idx]
         if when >= trig["stamp"] and trig["file"] not in space_latencies:
             if screen.matches_preview(trig["file"], False, stress, preview_banner=True):
@@ -283,6 +291,9 @@ def examine_manual(path, data, stress):
         else:
             require(screen.matches_preview(trig["file"], False, stress, preview_banner=True),
                     f"Preview swapped after completion for file {trig['file']}")
+
+    for move in stress_moves:
+        require(move["file"] in stress_move_seen, f"Missing selection move to file {move['file']} before Space")
 
     for trig in triggers:
         require(trig["file"] in space_latencies, f"Missing Space preview for file {trig['file']}")

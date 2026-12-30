@@ -261,8 +261,7 @@ public sealed class ReadingSessionTests
 
         using var session = Prepare(data);
         // Move to empty (index 0) and expand
-        while (session.SelectedIndex > 0)
-            session.MoveSelection(-1);
+        MoveTo(session, "empty", -1);
 
         Assert.True(session.ExpandOrEnterSelected());
         session.UpdateReads();

@@ -63,7 +63,12 @@ After startup, the feeder sends 24 Down presses 163 ms apart, one more at 4.2 s,
 - In `--stress`, every file numbered 006, 016, 026 and so on contains 2,097,100 bytes. The next two files contain binary data and a payload one byte over the 2 MiB limit respectively. File 146 exercises a large read immediately after scrolling stops.
 - In `--unicode`, long lines include tabs, Cyrillic, wide characters, emoji and combining marks. After file 146 the feeder sends 60 Up presses, then five cycles of PgDn, Right, Left and PgUp. The report checks the selected names, matching previews and visible text after each page and pan. The extra steps are reported separately from the Down sequence.
 
-`first`, `single`, `repeat` and `up` measure the selection highlight. `preview`, `final_preview` and `up_preview` measure the corresponding content or error from the same input time. During a read, Revi keeps the previous text and its own title together for up to 40 ms while the tree moves immediately. The timer never delays a ready preview. `loading` counts frames containing `Loading…` during the Down sequence.
+`first`, `single`, `repeat` and `up` measure the selection highlight.
+
+- In the current manual mode (`--baseline-manual` and candidate runs), moving in the tree keeps the last requested preview intact. `space_preview` and `final_preview` measure the response from `Space` (`final_preview` is file 146), and `enter_open` in `--unicode` measures opening file 086 from `Enter`. In `--stress`, the report checks that the selection moved to files 147 and 148 before each `Space` while the previous preview stayed unchanged.
+- In the legacy automatic mode (pre-Mode-A baselines without `--baseline-manual`), `preview`, `final_preview` and `up_preview` measure the corresponding content or error from the arrow key input time.
+
+During a read, Revi keeps the previous text and its own title together for up to 40 ms while the tree moves immediately. The timer never delays a ready preview. `loading` counts frames containing `Loading…` during the Down sequence.
 
 Times run from `WriteConsoleInputW` to the end of the matching output frame in `wezterm record`. The parser aligns the clocks with two markers, checks the highlighted file and reads a separate identifier from preview content. It recognizes Revi's selection background, Yazi's reverse video and partial status and preview updates at this size. Check the casts when changing colors, layout, frame boundaries or the fixture. The results exclude hardware input, keyboard encoding and physical display latency. Files are freshly generated with an uncontrolled OS cache.
 
