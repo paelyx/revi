@@ -531,7 +531,7 @@ public sealed class ReadingSessionTests
     }
 
     [Fact]
-    public void EnterOnDirectory_ExpandsAndMovesToFirstChildWhileKeepingTreeFocusAndPreview()
+    public void EnterOnDirectory_TogglesExpandAndCollapseWhileKeepingTreeFocusAndPreview()
     {
         var data = new Builder()
             .WithDirectory("src")
@@ -557,19 +557,24 @@ public sealed class ReadingSessionTests
         Assert.Equal(TreeNodeState.Expanded, session.SelectedNode!.State);
         Assert.Equal(SessionFocus.Tree, session.Focus);
         Assert.Equal("A.cs", session.Preview?.RelativePath);
+        Assert.Contains(session.TreeRows, row => row.Entry.Name == "Program.cs");
 
-        // Second Enter on expanded directory moves selection to first child
+        // Second Enter on expanded directory collapses it like Left arrow, keeping Tree focus and preview intact
         Assert.True(session.OpenSelected());
-        Assert.Equal("Program.cs", session.Selected?.Name);
+        Assert.Equal(TreeNodeState.Collapsed, session.SelectedNode.State);
+        Assert.Equal("src", session.Selected?.Name);
         Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Equal("A.cs", session.Preview?.RelativePath);
+        Assert.DoesNotContain(session.TreeRows, row => row.Entry.Name == "Program.cs");
 
-        // Enter on empty expanded directory returns false
+        // Enter on empty expanded directory also collapses it
         while (session.Selected?.Name != "empty")
             session.MoveSelection(1);
         Assert.True(session.OpenSelected());
         session.UpdateReads();
         Assert.True(session.SelectedNode.IsEmpty);
-        Assert.False(session.OpenSelected());
+        Assert.True(session.OpenSelected());
+        Assert.Equal(TreeNodeState.Collapsed, session.SelectedNode.State);
     }
 
     [Fact]

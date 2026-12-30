@@ -350,7 +350,7 @@ public sealed class ReadingSession : IDisposable
             return false;
 
         if (node.Entry.IsDirectory)
-            return ExpandOrEnterSelected();
+            return node.IsExpanded ? CollapseOrMoveToParent() : ExpandOrEnterSelected();
 
         var previousPreview = Preview;
         ClearPreview();
