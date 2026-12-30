@@ -71,6 +71,110 @@ public sealed class ReadingSessionIntegrationTests
         Assert.Equal(coreBytes, await File.ReadAllBytesAsync(fixture.PathOf("src/Core/A.cs")));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RevealActiveFile_RemovedVisibleFileOrDirectoryReplacementPreservesBufferAndOtherFiles(bool replace)
+    {
+        using var fixture = new Fixture().WithFile("A.txt", "original").WithFile("B.txt", "unchanged");
+        using var session = new ReadingSession(fixture.Root, new ProjectReader());
+        await WaitForPendingReadsAsync(session);
+        var buffer = session.DisplayedContent;
+        session.MoveSelection(1);
+        session.EscapeTree();
+        var selected = session.SelectedNode;
+        var path = fixture.PathOf("A.txt");
+        File.Delete(path);
+        if (replace)
+            Directory.CreateDirectory(path);
+
+        session.RevealActiveFile();
+        await WaitForPendingReadsAsync(session);
+
+        Assert.Equal(ReadError.NotFound, session.RevealError);
+        Assert.Same(selected, session.SelectedNode);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.Same(buffer, session.DisplayedContent);
+        Assert.Equal("unchanged", await File.ReadAllTextAsync(fixture.PathOf("B.txt")));
+        Assert.False(File.Exists(path));
+        Assert.Equal(replace, Directory.Exists(path));
+    }
+
+    [Fact]
+    public async Task RevealActiveFile_DeepCollapsedPathUsesOriginalSnapshotAfterDiskContentChanges()
+    {
+        using var fixture = new Fixture().WithFile("src/Core/A.cs", "original").WithFile("README.md", "root");
+        using var session = new ReadingSession(fixture.Root, new ProjectReader());
+        await WaitForPendingReadsAsync(session);
+        session.MoveSelection(-1);
+        for (var i = 0; i < 2; i++)
+        {
+            Assert.True(session.ExpandOrEnterSelected());
+            await WaitForPendingReadsAsync(session);
+            Assert.True(session.ExpandOrEnterSelected());
+        }
+        session.OpenSelected();
+        await WaitForPendingReadsAsync(session);
+        var path = session.ActiveTab!.Path;
+        await File.WriteAllTextAsync(path, "updated");
+        session.FocusTree();
+        session.MoveSelectionBy(-2);
+        session.CollapseOrMoveToParent();
+        session.MoveSelection(1);
+        session.EscapeTree();
+
+        session.RevealActiveFile();
+        await WaitForPendingReadsAsync(session);
+
+        Assert.Equal(path, session.Selected?.Path);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Equal(["original"], session.DisplayedContent?.Lines);
+        Assert.Equal("updated", await File.ReadAllTextAsync(path));
+        Assert.Equal("root", await File.ReadAllTextAsync(fixture.PathOf("README.md")));
+    }
+
+    [Fact]
+    public async Task RevealActiveFile_RestoredFileInExpandedDirectory_RevealsFileAndPreservesSibling()
+    {
+        using var fixture = new Fixture()
+            .WithFile("src/A.txt", "original")
+            .WithFile("src/B.txt", "unchanged");
+        using var session = new ReadingSession(fixture.Root, new ProjectReader());
+        await WaitForPendingReadsAsync(session);
+
+        Assert.True(session.ExpandOrEnterSelected()); // src
+        await WaitForPendingReadsAsync(session);
+        Assert.True(session.ExpandOrEnterSelected()); // src/A.txt
+        session.OpenSelected();
+        await WaitForPendingReadsAsync(session);
+        var path = session.ActiveTab!.Path;
+
+        // Remove A.txt and reload src so the expanded listing only contains B.txt.
+        File.Delete(path);
+        session.FocusTree();
+        Assert.True(session.CollapseOrMoveToParent()); // src
+        Assert.True(session.CollapseOrMoveToParent()); // collapse src
+        Assert.True(session.ExpandOrEnterSelected());
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(["src", "B.txt"], session.TreeRows.Select(row => row.Entry.Name));
+        Assert.True(session.ExpandOrEnterSelected()); // B.txt
+        var bNode = session.SelectedNode!;
+
+        session.RevealActiveFile();
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(ReadError.NotFound, session.RevealError);
+
+        await File.WriteAllTextAsync(path, "restored", new UTF8Encoding(false));
+        session.RevealActiveFile();
+        await WaitForPendingReadsAsync(session);
+
+        Assert.Equal(path, session.Selected?.Path);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Null(session.RevealError);
+        Assert.Same(bNode, session.TreeRows.Single(row => row.Entry.Name == "B.txt"));
+        Assert.Equal("unchanged", await File.ReadAllTextAsync(fixture.PathOf("src/B.txt")));
+    }
+
     private static async Task WaitForPendingReadsAsync(ReadingSession session)
     {
         for (var i = 0; i < 10; i++)

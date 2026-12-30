@@ -13,6 +13,7 @@ public sealed class ReadingSession : IDisposable
     private readonly List<TabRead> _tabReads = [];
     private RootDirectoryRead? _rootRead;
     private PreviewRead? _previewRead;
+    private RevealRequest? _reveal;
     private Task? _pendingRead;
     private bool _pendingDirty = true;
     private long _nextRequestId;
@@ -31,6 +32,8 @@ public sealed class ReadingSession : IDisposable
     public string Root { get; private set; }
     public bool IsLoadingDirectory => _rootRead is not null;
     public ReadError? DirectoryError { get; private set; }
+    public ReadError? RevealError { get; private set; }
+    public bool IsRevealing => _reveal is not null;
     public SessionFocus Focus { get; private set; } = SessionFocus.Tree;
     public IReadOnlyList<TreeNode> TreeRows => _treeRows;
     public int SelectedIndex { get; private set; } = -1;
@@ -195,11 +198,373 @@ public sealed class ReadingSession : IDisposable
             changed = true;
         }
 
+        // A directory outside the route may also have shifted the target row.
+        if (_reveal is { Directory: { State: not TreeNodeState.Loading } directory } waiting)
+        {
+            if (directory.State == TreeNodeState.Expanded)
+                ContinueReveal(waiting, directory, directory.Children, directory.Depth + 1, freshlyLoaded: true);
+            else
+                FailReveal(directory.Error ?? ReadError.ReadFailed);
+        }
+
+        if (_reveal is { Check: { Task.IsCompleted: true } check } reveal)
+        {
+            FinishReveal(reveal, check);
+            changed = true;
+        }
+
+        if (_reveal is { Refresh: { Task.IsCompleted: true } refresh } refreshing)
+        {
+            FinishRevealRefresh(refreshing, refresh);
+            changed = true;
+        }
+
         return changed;
+    }
+
+    public bool RevealActiveFile()
+    {
+        if (ActiveTab is not { } tab)
+            return false;
+
+        // A repeated command can reuse an in-flight expansion or refresh,
+        // but must re-check file availability before committing the reveal.
+        if (_reveal is { } pending
+            && ReferenceEquals(pending.Tab, tab)
+            && (pending.Directory is not null || pending.Refresh is not null))
+        {
+            _reveal = pending with { Id = ++_nextRequestId, Verified = false };
+            return true;
+        }
+
+        CancelReveal();
+        var relative = Path.GetRelativePath(Root, tab.Path);
+        var parts = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (Path.IsPathRooted(relative) || parts[0] is ".." or ".")
+        {
+            FailReveal(ReadError.OutsideRoot);
+            return true;
+        }
+
+        ContinueReveal(new RevealRequest(++_nextRequestId, tab, parts), parent: null, _rootNodes, depth: 0, freshlyLoaded: false);
+        return true;
+    }
+
+    private void ContinueReveal(
+        RevealRequest request,
+        TreeNode? parent,
+        IReadOnlyList<TreeNode> nodes,
+        int depth,
+        bool freshlyLoaded)
+    {
+        while (true)
+        {
+            var last = depth == request.Parts.Length - 1;
+            var node = nodes.FirstOrDefault(child => last
+                ? child.Entry.Path == request.Tab.Path
+                : child.Entry.Name == request.Parts[depth]);
+            if (node is null || node.Entry.IsDirectory == last)
+            {
+                if (!freshlyLoaded)
+                {
+                    StartFileCheck(request, target: null, parent, pendingMerges: null);
+                    return;
+                }
+
+                FailReveal(ReadError.NotFound);
+                return;
+            }
+
+            if (last)
+            {
+                StartFileCheck(request, node, refreshParent: null, pendingMerges: null);
+                return;
+            }
+
+            if (node.State != TreeNodeState.Expanded)
+            {
+                var expand = node.State == TreeNodeState.Collapsed;
+                _reveal = request with { Directory = node, OwnsExpansion = expand };
+                if (expand)
+                    StartExpansion(node, request.Id);
+                return;
+            }
+
+            parent = node;
+            nodes = node.Children;
+            depth++;
+            freshlyLoaded = false;
+        }
+    }
+
+    private void StartFileCheck(
+        RevealRequest request,
+        TreeNode? target,
+        TreeNode? refreshParent,
+        IReadOnlyList<PendingMerge>? pendingMerges)
+    {
+        var cts = new CancellationTokenSource();
+        var check = new FileCheck(target, refreshParent, pendingMerges, _reader.CheckFileAsync(request.Tab.Path, cts.Token), cts);
+        _reveal = request with { Directory = null, Check = check, Refresh = null };
+        _pendingDirty = true;
+    }
+
+    private void FinishReveal(RevealRequest request, FileCheck check)
+    {
+        _reveal = null;
+        _pendingDirty = true;
+        check.Cancellation.Dispose();
+        if (ActiveTab != request.Tab)
+        {
+            TreeVersion++;
+            return;
+        }
+
+        if (check.Target is { RowIndex: < 0 })
+        {
+            TreeVersion++;
+            return;
+        }
+
+        if (check.Task.IsFaulted)
+            _ = check.Task.Exception;
+
+        var error = check.Task.IsCompletedSuccessfully ? check.Task.Result : ReadError.ReadFailed;
+        if (error is { } failure)
+        {
+            FailReveal(failure);
+            return;
+        }
+
+        if (check.Target is { } target)
+        {
+            CompleteReveal(request.Tab, target);
+            return;
+        }
+
+        if (check.PendingMerges is { } pendingMerges)
+        {
+            CommitPendingMerges(request.Tab, pendingMerges);
+            return;
+        }
+
+        if (!IsRefreshRootValid(check.RefreshParent))
+        {
+            TreeVersion++;
+            return;
+        }
+
+        var refreshPath = check.RefreshParent?.Entry.Path ?? Root;
+        var depth = check.RefreshParent is { } parent ? parent.Depth + 1 : 0;
+        var cts = new CancellationTokenSource();
+        var refresh = new RefreshRead(check.RefreshParent, refreshPath, depth, _reader.ReadDirectoryAsync(refreshPath, cts.Token), cts);
+        _reveal = request with { Directory = null, Check = null, Refresh = refresh, Verified = true };
+        _pendingDirty = true;
+    }
+
+    private void FinishRevealRefresh(RevealRequest request, RefreshRead refresh)
+    {
+        _reveal = null;
+        _pendingDirty = true;
+        refresh.Cancellation.Dispose();
+        if (ActiveTab != request.Tab)
+        {
+            TreeVersion++;
+            return;
+        }
+
+        var rootParent = request.PendingMerges is { Count: > 0 } existing ? existing[0].Parent : refresh.Parent;
+        if (!IsRefreshRootValid(rootParent))
+        {
+            TreeVersion++;
+            return;
+        }
+
+        var listing = ExtractDirectoryListing(refresh.Task, refresh.Path);
+        if (listing is null)
+        {
+            TreeVersion++;
+            return;
+        }
+
+        var error = listing.Error ?? (listing.RequestedFile is not null ? ReadError.ReadFailed : null);
+        if (error is { } failure)
+        {
+            FailReveal(failure);
+            return;
+        }
+
+        var last = refresh.Depth == request.Parts.Length - 1;
+        var match = FindEntry(listing.Entries, request.Tab.Path, request.Parts[refresh.Depth], last);
+        if (match is null || match.IsDirectory == last)
+        {
+            FailReveal(ReadError.NotFound);
+            return;
+        }
+
+        var merge = new PendingMerge(refresh.Parent, refresh.Path, listing.Entries);
+        var merges = request.PendingMerges is { Count: > 0 } previous
+            ? (IReadOnlyList<PendingMerge>)[.. previous, merge]
+            : [merge];
+
+        if (!last)
+        {
+            var cts = new CancellationTokenSource();
+            var nextRefresh = new RefreshRead(Parent: null, match.Path, refresh.Depth + 1, _reader.ReadDirectoryAsync(match.Path, cts.Token), cts);
+            _reveal = request with { Refresh = nextRefresh, PendingMerges = merges };
+            _pendingDirty = true;
+            return;
+        }
+
+        if (!request.Verified)
+        {
+            StartFileCheck(request with { PendingMerges = merges }, target: null, refreshParent: null, merges);
+            return;
+        }
+
+        CommitPendingMerges(request.Tab, merges);
+    }
+
+    private void CommitPendingMerges(DocumentTab tab, IReadOnlyList<PendingMerge> merges)
+    {
+        if (!IsRefreshRootValid(merges[0].Parent))
+        {
+            TreeVersion++;
+            return;
+        }
+
+        IReadOnlyList<TreeNode> nodes;
+        if (merges[0].Parent is { } dir)
+        {
+            var removed = dir.MergeChildren(merges[0].Entries);
+            for (var i = 0; i < removed.Count; i++)
+                CancelSubtreeReads(removed[i]);
+            nodes = dir.Children;
+        }
+        else
+        {
+            var removed = TreeNode.MergeEntries(
+                _rootNodes,
+                merges[0].Entries,
+                entry => new TreeNode(entry, entry.Name, depth: 0, parent: null));
+            for (var i = 0; i < removed.Count; i++)
+                CancelSubtreeReads(removed[i]);
+            nodes = _rootNodes;
+        }
+
+        for (var i = 1; i < merges.Count; i++)
+        {
+            var child = nodes.FirstOrDefault(node => node.Entry.IsDirectory && node.Entry.Path == merges[i].Path);
+            if (child is null)
+            {
+                RebuildTreeRows(preserveSelection: true);
+                FailReveal(ReadError.NotFound);
+                return;
+            }
+
+            child.ApplyChildren(merges[i].Entries);
+            nodes = child.Children;
+        }
+
+        var target = nodes.FirstOrDefault(node => !node.Entry.IsDirectory && node.Entry.Path == tab.Path);
+        RebuildTreeRows(preserveSelection: true);
+        if (target is null || target.RowIndex < 0)
+        {
+            FailReveal(ReadError.NotFound);
+            return;
+        }
+
+        CompleteReveal(tab, target);
+    }
+
+    private static bool IsRefreshRootValid(TreeNode? rootParent) =>
+        rootParent is null || (rootParent.State == TreeNodeState.Expanded && rootParent.RowIndex >= 0);
+
+    private static ProjectEntry? FindEntry(IReadOnlyList<ProjectEntry> entries, string targetPath, string name, bool last)
+    {
+        for (var i = 0; i < entries.Count; i++)
+        {
+            var entry = entries[i];
+            if (last ? entry.Path == targetPath : entry.Name == name)
+                return entry;
+        }
+
+        return null;
+    }
+
+    private void CompleteReveal(DocumentTab tab, TreeNode target)
+    {
+        _reveal = null;
+        _pendingDirty = true;
+        if (ActiveTab != tab || target.RowIndex < 0)
+        {
+            TreeVersion++;
+            return;
+        }
+
+        if (ClearPreview() || Focus != SessionFocus.Tree)
+            ContentVersion++;
+        SelectedIndex = target.RowIndex;
+        Focus = SessionFocus.Tree;
+        TreeVersion++;
+    }
+
+    private void FailReveal(ReadError error)
+    {
+        _reveal = null;
+        RevealError = error;
+        TreeVersion++;
+    }
+
+    private void ReleaseRevealForNode(TreeNode? node)
+    {
+        if (_reveal is { OwnsExpansion: true, Directory: { } directory } && ReferenceEquals(directory, node))
+            _reveal = _reveal with { OwnsExpansion = false };
+
+        CancelReveal();
+    }
+
+    private void CancelReveal()
+    {
+        var treeChanged = false;
+        if (RevealError is not null)
+        {
+            RevealError = null;
+            treeChanged = true;
+        }
+
+        if (_reveal is { Check: { } check })
+        {
+            CancelAndDispose(check.Cancellation);
+            _pendingDirty = true;
+            treeChanged = true;
+        }
+        else if (_reveal is { Refresh: { } refresh })
+        {
+            CancelAndDispose(refresh.Cancellation);
+            _pendingDirty = true;
+            treeChanged = true;
+        }
+        else if (_reveal is { OwnsExpansion: true, Directory: { } directory })
+        {
+            CancelSubtreeReads(directory);
+            directory.Collapse();
+            RebuildTreeRows(preserveSelection: true);
+            treeChanged = true;
+        }
+        else if (_reveal is not null)
+        {
+            treeChanged = true;
+        }
+
+        _reveal = null;
+        if (treeChanged)
+            TreeVersion++;
     }
 
     public bool FocusTree()
     {
+        CancelReveal();
         if (Focus == SessionFocus.Tree)
             return false;
 
@@ -214,6 +579,9 @@ public sealed class ReadingSession : IDisposable
 
     public bool MoveSelectionBy(int delta)
     {
+        if (_reveal is not null || RevealError is not null)
+            CancelReveal();
+
         if (delta == 0 || _treeRows.Count == 0)
             return false;
 
@@ -240,6 +608,7 @@ public sealed class ReadingSession : IDisposable
 
     public bool MoveExpandedDirectory(int direction)
     {
+        CancelReveal();
         if (SelectedIndex < 0 || direction == 0 || _expandedRows.Count == 0)
             return false;
 
@@ -276,19 +645,14 @@ public sealed class ReadingSession : IDisposable
 
     public bool ExpandOrEnterSelected()
     {
-        if (SelectedNode is not { Entry.IsDirectory: true } node)
+        var node = SelectedNode;
+        ReleaseRevealForNode(node);
+        if (node is not { Entry.IsDirectory: true })
             return false;
 
         if (node.State == TreeNodeState.Collapsed)
         {
-            var id = ++_nextRequestId;
-            var cts = new CancellationTokenSource();
-            node.MarkLoading(id);
-            var task = _reader.ReadDirectoryAsync(node.Entry.Path, cts.Token);
-            _directoryReads.Add(new DirectoryRead(id, node, task, cts));
-            _pendingDirty = true;
-            RebuildTreeRows(preserveSelection: true);
-            TreeVersion++;
+            StartExpansion(node, ++_nextRequestId);
             return true;
         }
 
@@ -302,9 +666,22 @@ public sealed class ReadingSession : IDisposable
         return false;
     }
 
+    private void StartExpansion(TreeNode node, long id)
+    {
+        var cts = new CancellationTokenSource();
+        node.MarkLoading(id);
+        var task = _reader.ReadDirectoryAsync(node.Entry.Path, cts.Token);
+        _directoryReads.Add(new DirectoryRead(id, node, task, cts));
+        _pendingDirty = true;
+        RebuildTreeRows(preserveSelection: true);
+        TreeVersion++;
+    }
+
     public bool CollapseOrMoveToParent()
     {
-        if (SelectedNode is not { } node)
+        var node = SelectedNode;
+        ReleaseRevealForNode(node);
+        if (node is null)
             return false;
 
         if (node.Entry.IsDirectory && node.IsExpanded)
@@ -328,6 +705,7 @@ public sealed class ReadingSession : IDisposable
 
     public bool PreviewSelected()
     {
+        CancelReveal();
         if (SelectedNode is not { Entry.IsDirectory: false } node)
             return false;
 
@@ -358,7 +736,9 @@ public sealed class ReadingSession : IDisposable
 
     public bool OpenSelected()
     {
-        if (SelectedNode is not { } node)
+        var node = SelectedNode;
+        ReleaseRevealForNode(node);
+        if (node is null)
             return false;
 
         if (node.Entry.IsDirectory)
@@ -375,6 +755,7 @@ public sealed class ReadingSession : IDisposable
 
     public bool SwitchTab(int direction)
     {
+        CancelReveal();
         if (direction == 0 || _tabs.Count <= 1 || ActiveTab is null)
             return false;
 
@@ -397,6 +778,7 @@ public sealed class ReadingSession : IDisposable
 
     public bool CloseActiveTab()
     {
+        CancelReveal();
         if (ActiveTab is not { } tab || tab.IsModified)
             return false;
 
@@ -429,6 +811,7 @@ public sealed class ReadingSession : IDisposable
 
     public bool EscapeTree()
     {
+        CancelReveal();
         var changed = ClearPreview();
         if (ActiveTab is not null && Focus != SessionFocus.Document)
         {
@@ -445,6 +828,7 @@ public sealed class ReadingSession : IDisposable
 
     public bool Scroll(int delta, int rows)
     {
+        CancelReveal();
         if (Preview is not null)
             return Preview.Scroll(delta, rows);
 
@@ -456,6 +840,7 @@ public sealed class ReadingSession : IDisposable
 
     public bool ScrollHorizontally(int columns)
     {
+        CancelReveal();
         if (Preview is not null)
             return Preview.ScrollHorizontally(columns);
 
@@ -471,6 +856,7 @@ public sealed class ReadingSession : IDisposable
             return;
 
         _disposed = true;
+        CancelReveal();
         if (_rootRead is not null)
         {
             CancelAndDispose(_rootRead.Cancellation);
@@ -675,7 +1061,11 @@ public sealed class ReadingSession : IDisposable
 
     private Task? BuildPendingRead()
     {
-        var count = (_rootRead is not null ? 1 : 0)
+        var check = _reveal?.Check;
+        var refresh = _reveal?.Refresh;
+        var count = (check is not null ? 1 : 0)
+            + (refresh is not null ? 1 : 0)
+            + (_rootRead is not null ? 1 : 0)
             + (_previewRead is not null ? 1 : 0)
             + _tabReads.Count
             + _directoryReads.Count;
@@ -685,6 +1075,10 @@ public sealed class ReadingSession : IDisposable
 
         if (count == 1)
         {
+            if (check is not null)
+                return check.Task;
+            if (refresh is not null)
+                return refresh.Task;
             if (_rootRead is not null)
                 return _rootRead.Task;
             if (_previewRead is not null)
@@ -696,6 +1090,10 @@ public sealed class ReadingSession : IDisposable
 
         var tasks = new Task[count];
         var index = 0;
+        if (check is not null)
+            tasks[index++] = check.Task;
+        if (refresh is not null)
+            tasks[index++] = refresh.Task;
         if (_rootRead is not null)
             tasks[index++] = _rootRead.Task;
         if (_previewRead is not null)
@@ -748,6 +1146,34 @@ public sealed class ReadingSession : IDisposable
         }
     }
 
+    private sealed record RevealRequest(long Id, DocumentTab Tab, string[] Parts)
+    {
+        public TreeNode? Directory { get; init; }
+        public bool OwnsExpansion { get; init; }
+        public FileCheck? Check { get; init; }
+        public RefreshRead? Refresh { get; init; }
+        public IReadOnlyList<PendingMerge>? PendingMerges { get; init; }
+        public bool Verified { get; init; }
+    }
+
+    private sealed record FileCheck(
+        TreeNode? Target,
+        TreeNode? RefreshParent,
+        IReadOnlyList<PendingMerge>? PendingMerges,
+        Task<ReadError?> Task,
+        CancellationTokenSource Cancellation);
+
+    private sealed record RefreshRead(
+        TreeNode? Parent,
+        string Path,
+        int Depth,
+        Task<DirectoryListing> Task,
+        CancellationTokenSource Cancellation);
+
+    private sealed record PendingMerge(
+        TreeNode? Parent,
+        string Path,
+        IReadOnlyList<ProjectEntry> Entries);
     private sealed record RootDirectoryRead(Task<DirectoryListing> Task, CancellationTokenSource Cancellation);
     private sealed record DirectoryRead(long Id, TreeNode Node, Task<DirectoryListing> Task, CancellationTokenSource Cancellation);
     private sealed record TabRead(long Id, DocumentTab Tab, Task<FilePreview> Task, CancellationTokenSource Cancellation);

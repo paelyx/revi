@@ -18,6 +18,23 @@ public sealed class ProjectReader : IProjectReader
     public Task<FilePreview> ReadFileAsync(string path, CancellationToken token) =>
         Task.Run(() => ReadFile(path, token), token);
 
+    public Task<ReadError?> CheckFileAsync(string path, CancellationToken token) =>
+        Task.Run<ReadError?>(() =>
+        {
+            try
+            {
+                if ((File.GetAttributes(path) & FileAttributes.Directory) != 0)
+                    return ReadError.NotFound;
+
+                using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                return null;
+            }
+            catch (Exception ex) when (MapError(ex) is { } error)
+            {
+                return error;
+            }
+        }, token);
+
     private static DirectoryListing ReadDirectory(string startPath, CancellationToken token)
     {
         try

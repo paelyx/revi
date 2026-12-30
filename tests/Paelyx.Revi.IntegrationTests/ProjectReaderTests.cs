@@ -167,6 +167,20 @@ public sealed class ProjectReaderTests
         Assert.Equal(ReadError.NotFound, preview.Error);
     }
 
+    [Fact]
+    public async Task CheckFile_AllowsBinaryFilesReleasesHandleAndRejectsDirectoryOrMissingPath()
+    {
+        using var data = new Fixture().WithBytes("binary", [0, 1, 2]).WithDirectory("folder");
+        var path = data.PathOf("binary");
+
+        Assert.Null(await _reader.CheckFileAsync(path, CancellationToken.None));
+        Assert.Equal(ReadError.NotFound, await _reader.CheckFileAsync(data.PathOf("folder"), CancellationToken.None));
+        Assert.Equal(ReadError.NotFound, await _reader.CheckFileAsync(data.PathOf("missing"), CancellationToken.None));
+
+        using var exclusive = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
+        Assert.Equal(ReadError.ReadFailed, await _reader.CheckFileAsync(path, CancellationToken.None));
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory();

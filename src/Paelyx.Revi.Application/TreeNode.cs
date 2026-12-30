@@ -46,6 +46,32 @@ public sealed class TreeNode
         PendingReadId = null;
     }
 
+    internal IReadOnlyList<TreeNode> MergeChildren(IReadOnlyList<ProjectEntry> entries) =>
+        MergeEntries(_children, entries, entry => new TreeNode(entry, Path.Combine(RelativePath, entry.Name), Depth + 1, this));
+
+    internal static IReadOnlyList<TreeNode> MergeEntries(
+        List<TreeNode> target,
+        IReadOnlyList<ProjectEntry> entries,
+        Func<ProjectEntry, TreeNode> createNode)
+    {
+        var existing = new Dictionary<(string Path, bool IsDirectory), TreeNode>(target.Count);
+        for (var i = 0; i < target.Count; i++)
+            existing[(target[i].Entry.Path, target[i].Entry.IsDirectory)] = target[i];
+
+        var next = new List<TreeNode>(entries.Count);
+        for (var i = 0; i < entries.Count; i++)
+        {
+            var entry = entries[i];
+            next.Add(existing.Remove((entry.Path, entry.IsDirectory), out var node)
+                ? node
+                : createNode(entry));
+        }
+
+        target.Clear();
+        target.AddRange(next);
+        return existing.Count == 0 ? [] : [.. existing.Values];
+    }
+
     internal void Fail(ReadError error)
     {
         _children.Clear();
