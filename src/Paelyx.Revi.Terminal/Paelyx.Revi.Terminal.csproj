@@ -5,6 +5,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="EdgeLeft.png;EdgeRight.png" />
     <PackageReference Include="Wcwidth" Version="5.0.2" />
   </ItemGroup>
 </Project>

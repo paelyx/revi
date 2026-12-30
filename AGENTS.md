@@ -25,7 +25,7 @@ Each adapter references only `Application` among Revi projects. Keep shared buil
 
 Use English for UI messages and preserve paths and user input verbatim. Keep navigation responsive during reads, highlighting and Git queries. Ignore stale preview results, including errors, even when the user returns to the same file.
 
-Use the rounded styles from [TerminalTheme](src/Paelyx.Revi.Terminal/TerminalTheme.cs) for every tab and for the selected row in trees, lists and dialogs across all modules. Use `Cursor` for the selected row or active tab when its pane has focus, `InactiveCursor` when it loses focus, and `InactiveTab` for all other tabs. Reserve one terminal cell per edge before clipping or padding the content, then wrap it with the style's `Start` and `End`. Keep Powerline glyphs and ANSI styling in `TerminalTheme`.
+Use the rounded styles from [TerminalTheme](src/Paelyx.Revi.Terminal/TerminalTheme.cs) for every tab and for the selected row in trees, lists and dialogs across all modules. Use `Cursor` for the selected row or active tab when its pane has focus, `InactiveCursor` when it loses focus, and `InactiveTab` for all other tabs. Reserve one terminal cell per edge before clipping or padding the content, then wrap it with the style's `Start` and `End`. Keep the half-radius corners for WezTerm, the Powerline fallback and ANSI styling in `TerminalTheme`.
 
 For interactive changes, check keyboard navigation and cursor restoration in WezTerm.
 

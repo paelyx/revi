@@ -147,8 +147,9 @@ def frames(path, markers, initial_check=True):
     require(re.fullmatch(r"(?:\033\[\d+;\d+H)*", pending), "Incomplete frame")
 
 
-# Accept the original background and the rounded cursor with reverse video.
-REVI_CURSOR = r"(?:\033\[48;2;200;192;147m ?|\033\[38;2;200;192;147m\ue0b6\033\[7m)"
+# One-cell WezTerm corner overlay, Powerline and legacy solid selection.
+EDGE_MASK = r"\033\[D\033\]1337;File=[^\007]+\007"
+REVI_CURSOR = rf"(?:\033\[48;2;200;192;147m ?|\033\[38;2;200;192;147m(?:\ue0b6\033\[7m|\033\[7m {EDGE_MASK}))"
 
 
 def selection(body, previous, yazi):

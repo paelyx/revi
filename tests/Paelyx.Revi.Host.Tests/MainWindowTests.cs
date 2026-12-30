@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Text;
+using System.Text.RegularExpressions;
 using Paelyx.Revi.Application;
 using Paelyx.Revi.Terminal;
 using Xunit;
@@ -89,9 +90,10 @@ public sealed class MainWindowTests
 
         var frame = window.Render(44, 8);
 
-        var visible = System.Text.RegularExpressions.Regex.Replace(frame, @"\e\[[\d;]+m", "");
-        Assert.Contains("\e[3;2H\uE0B6  界界… \uE0B4", visible);
-        Assert.Contains("─\uE0B6A.cs\uE0B4─\uE0B6界界界.txt\uE0B4─", visible);
+        var visible = Regex.Replace(frame, @"\e\[[\d;]+m", "");
+        visible = Regex.Replace(visible, @" \e\[D\e\]1337;File=inline=1;width=1;height=1;[^\a]+\a|[\uE0B6\uE0B4]", "|");
+        Assert.Contains("\e[3;2H|  界界… |", visible);
+        Assert.Contains("─|A.cs|─|界界界.txt|─", visible);
         Assert.Contains(TerminalTheme.InactiveTab.Start + "A.cs" + TerminalTheme.InactiveTab.End, frame);
     }
 
