@@ -23,13 +23,13 @@ Pass a subdirectory or a file to open it directly.
 | --- | --- |
 | Alt+1 | Focus the file tree without changing the active document or position |
 | ↑ / ↓ | Move between visible files and directories in the tree, or scroll by line in the document |
-| Ctrl+↑ / Ctrl+↓ | Jump to the nearest expanded directory above or below in the tree |
+| Ctrl+↑ / Ctrl+↓ | Jump between expanded directories in the tree, stepping onto the adjacent collapsed folder at the edge |
 | → | Expand a directory, or move to its first child; pan right in the document |
 | ← | Collapse an expanded directory, or move to its parent; pan left in the document |
 | Space | Show a single temporary preview for the selected file while staying in the tree |
 | Enter | Dismiss any preview, open or activate the selected file tab and focus the document |
 | Esc | Dismiss any preview in the tree and return focus to the active document |
-| PgUp / PgDn | Scroll the displayed document or preview by one page |
+| PgUp / PgDn | Page through the file tree when focused there, or scroll the document by one page |
 | Ctrl+Q | Return to the shell |
 
 Previews support UTF-8 and BOM-marked Unicode text up to 2 MiB.

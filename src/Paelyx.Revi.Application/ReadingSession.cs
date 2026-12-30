@@ -6,6 +6,8 @@ public sealed class ReadingSession : IDisposable
     private readonly List<TreeNode> _rootNodes = [];
     private readonly List<TreeNode> _treeRows = [];
     private readonly List<int> _expandedRows = [];
+    private int _lastCollapsedBeforeFirstExpanded = -1;
+    private int _firstCollapsedAfterLastExpanded = -1;
     private readonly List<DocumentTab> _tabs = [];
     private readonly List<DirectoryRead> _directoryReads = [];
     private readonly List<TabRead> _tabReads = [];
@@ -207,13 +209,16 @@ public sealed class ReadingSession : IDisposable
         return true;
     }
 
-    public bool MoveSelection(int direction)
+    public bool MoveSelection(int direction) =>
+        direction == 0 ? false : MoveSelectionBy(Math.Sign(direction));
+
+    public bool MoveSelectionBy(int delta)
     {
-        if (SelectedIndex < 0 || direction == 0)
+        if (SelectedIndex < 0 || delta == 0 || _treeRows.Count == 0)
             return false;
 
-        var index = SelectedIndex + Math.Sign(direction);
-        if (index < 0 || index >= _treeRows.Count || index == SelectedIndex)
+        var index = Math.Clamp(SelectedIndex + delta, 0, _treeRows.Count - 1);
+        if (index == SelectedIndex)
             return false;
 
         SelectedIndex = index;
@@ -231,16 +236,22 @@ public sealed class ReadingSession : IDisposable
         if (direction < 0)
         {
             var insertAt = pos >= 0 ? pos : ~pos;
-            if (insertAt == 0)
+            if (insertAt > 0)
+                target = _expandedRows[insertAt - 1];
+            else if (_lastCollapsedBeforeFirstExpanded >= 0 && SelectedIndex > _lastCollapsedBeforeFirstExpanded)
+                target = _lastCollapsedBeforeFirstExpanded;
+            else
                 return false;
-            target = _expandedRows[insertAt - 1];
         }
         else
         {
             var nextIndex = pos >= 0 ? pos + 1 : ~pos;
-            if (nextIndex >= _expandedRows.Count)
+            if (nextIndex < _expandedRows.Count)
+                target = _expandedRows[nextIndex];
+            else if (_firstCollapsedAfterLastExpanded >= 0 && SelectedIndex < _firstCollapsedAfterLastExpanded)
+                target = _firstCollapsedAfterLastExpanded;
+            else
                 return false;
-            target = _expandedRows[nextIndex];
         }
 
         if (target == SelectedIndex)
@@ -526,6 +537,8 @@ public sealed class ReadingSession : IDisposable
 
         _treeRows.Clear();
         _expandedRows.Clear();
+        _lastCollapsedBeforeFirstExpanded = -1;
+        _firstCollapsedAfterLastExpanded = -1;
 
         for (var i = 0; i < _rootNodes.Count; i++)
             AppendVisibleNodes(_rootNodes[i]);
@@ -551,8 +564,22 @@ public sealed class ReadingSession : IDisposable
         node.RowIndex = rowIndex;
         _treeRows.Add(node);
 
-        if (node.Entry.IsDirectory && node.IsExpanded)
-            _expandedRows.Add(rowIndex);
+        if (node.Entry.IsDirectory)
+        {
+            if (node.IsExpanded)
+            {
+                _expandedRows.Add(rowIndex);
+                _firstCollapsedAfterLastExpanded = -1;
+            }
+            else if (_expandedRows.Count == 0)
+            {
+                _lastCollapsedBeforeFirstExpanded = rowIndex;
+            }
+            else if (_firstCollapsedAfterLastExpanded < 0)
+            {
+                _firstCollapsedAfterLastExpanded = rowIndex;
+            }
+        }
 
         if (node.State == TreeNodeState.Expanded)
         {

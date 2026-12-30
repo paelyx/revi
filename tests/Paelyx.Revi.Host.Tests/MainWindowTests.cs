@@ -278,7 +278,39 @@ public sealed class MainWindowTests
     }
 
     [Fact]
-    public void Render_PreviewPagingAccountsForBannerHeightAndWideCharactersFitWithoutOverflow()
+    public void Handle_PageUpAndPageDownInTree_PageTreeWithoutScrollingDocument()
+    {
+        var data = new Builder()
+            .WithFile("1.txt", "l1", "l2", "l3", "l4", "l5", "l6")
+            .WithFile("2.txt", "b")
+            .WithFile("3.txt", "c")
+            .WithFile("4.txt", "d")
+            .WithFile("5.txt", "e");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        // Height 6 => Rows = 3
+        window.Render(60, 6);
+
+        // Focus document and scroll down, then Alt+1 back to tree
+        Assert.True(window.Handle(Key(ConsoleKey.Enter)));
+        Assert.True(window.Handle(Key(ConsoleKey.PageDown)));
+        Assert.Equal(3, session.ActiveTab!.FirstLine);
+
+        Assert.True(window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt)));
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+
+        // PageDown / PageUp in Tree moves tree selection by Rows (3), leaving document scroll untouched
+        Assert.True(window.Handle(Key(ConsoleKey.PageDown)));
+        Assert.Equal("4.txt", session.Selected?.Name);
+        Assert.Equal(3, session.ActiveTab.FirstLine);
+
+        Assert.True(window.Handle(Key(ConsoleKey.PageUp)));
+        Assert.Equal("1.txt", session.Selected?.Name);
+        Assert.Equal(3, session.ActiveTab.FirstLine);
+    }
+
+    [Fact]
+    public void Render_PreviewBannerAndWideCharactersFitWithoutOverflow()
     {
         var data = new Builder()
             .WithFile("A.txt", "a1")
@@ -297,7 +329,7 @@ public sealed class MainWindowTests
         Assert.Contains("l2", previewFrame);
         Assert.DoesNotContain("l3", previewFrame);
 
-        Assert.True(window.Handle(Key(ConsoleKey.PageDown)));
+        Assert.True(session.Scroll(2, 2));
         Assert.Equal(2, session.FirstLine);
         var paged = window.Render(60, 6);
         Assert.Contains("l3", paged);

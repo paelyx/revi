@@ -121,8 +121,8 @@ internal sealed class MainWindow(ReadingSession session)
             ConsoleKey.Spacebar => session.PreviewSelected(),
             ConsoleKey.Enter => session.OpenSelected(),
             ConsoleKey.Escape => session.EscapeTree(),
-            ConsoleKey.PageUp => session.Scroll(-ContentRows, ContentRows),
-            ConsoleKey.PageDown => session.Scroll(ContentRows, ContentRows),
+            ConsoleKey.PageUp => session.MoveSelectionBy(-Rows),
+            ConsoleKey.PageDown => session.MoveSelectionBy(Rows),
             _ => false
         };
     }

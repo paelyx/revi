@@ -364,8 +364,8 @@ def examine_tree(path, data):
         for exp in expands:
             b = exp["branch"]
             if b not in expand_lat and when >= exp["stamp"]:
-                # First child file-001.txt appears in tree column after dir-0b expands
-                if "file-001.txt" in body:
+                # Detect the frame when dir-0b transitions from loading to expanded (without "(loading)").
+                if (f"▾ dir-{b:02}" in body and "(loading)" not in body) or (b == 1 and "file-001.txt" in body):
                     expand_lat[b] = (when - exp["stamp"]) * 1000
 
         if jump_idx < len(jumps) and when >= jumps[jump_idx]["stamp"]:

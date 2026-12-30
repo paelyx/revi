@@ -162,6 +162,70 @@ public sealed class ReadingSessionTests
     }
 
     [Fact]
+    public void TreeNavigation_CtrlArrowsAtExpandedEdges_StepOnceOntoAdjacentCollapsedDirectoryAndStop()
+    {
+        var data = new Builder()
+            .WithDirectory("alpha")
+            .WithDirectory("beta")
+            .WithDirectory("src")
+            .WithDirectory("tests")
+            .WithDirectory("zzz")
+            .WithChildren("src", children => children.WithDirectory("Core").WithDirectory("Ui").WithFiles("Program.cs"))
+            .WithChildren("src/Core", children => children.WithFiles("A.cs"));
+
+        using var session = Prepare(data);
+        // Move to src and expand src and src/Core (leaving alpha, beta above and Ui, tests, zzz below collapsed)
+        while (session.Selected?.Name != "src")
+            session.MoveSelection(1);
+        Assert.True(session.ExpandOrEnterSelected());
+        session.UpdateReads();
+        Assert.True(session.ExpandOrEnterSelected()); // Core
+        Assert.True(session.ExpandOrEnterSelected());
+        session.UpdateReads();
+
+        // Ctrl+Down from Core (last expanded) -> steps once onto Ui (first collapsed dir after last expanded), then stops
+        Assert.True(session.MoveExpandedDirectory(1));
+        Assert.Equal("Ui", session.Selected?.Name);
+        Assert.False(session.MoveExpandedDirectory(1));
+        Assert.Equal("Ui", session.Selected?.Name);
+
+        // Ctrl+Up from Ui -> Core -> src -> steps once onto beta (nearest collapsed dir before first expanded), then stops
+        Assert.True(session.MoveExpandedDirectory(-1));
+        Assert.Equal("Core", session.Selected?.Name);
+        Assert.True(session.MoveExpandedDirectory(-1));
+        Assert.Equal("src", session.Selected?.Name);
+        Assert.True(session.MoveExpandedDirectory(-1));
+        Assert.Equal("beta", session.Selected?.Name);
+        Assert.False(session.MoveExpandedDirectory(-1));
+        Assert.Equal("beta", session.Selected?.Name);
+
+        // Ctrl+Down from beta returns to src
+        Assert.True(session.MoveExpandedDirectory(1));
+        Assert.Equal("src", session.Selected?.Name);
+    }
+
+    [Fact]
+    public void TreeNavigation_MoveSelectionBy_PagesTreeAndClampsAtBoundsWithoutTouchingContent()
+    {
+        var data = new Builder().WithFiles("1.cs", "2.cs", "3.cs", "4.cs", "5.cs");
+        using var session = Prepare(data);
+        var contentVersion = session.ContentVersion;
+
+        Assert.True(session.MoveSelectionBy(3));
+        Assert.Equal("4.cs", session.Selected?.Name);
+        Assert.True(session.MoveSelectionBy(3));
+        Assert.Equal("5.cs", session.Selected?.Name);
+        Assert.False(session.MoveSelectionBy(3));
+
+        Assert.True(session.MoveSelectionBy(-3));
+        Assert.Equal("2.cs", session.Selected?.Name);
+        Assert.True(session.MoveSelectionBy(-3));
+        Assert.Equal("1.cs", session.Selected?.Name);
+        Assert.False(session.MoveSelectionBy(-3));
+        Assert.Equal(contentVersion, session.ContentVersion);
+    }
+
+    [Fact]
     public void TreeNavigation_EmptyAndLoadingBranchesAreIndexed_ErrorCollapsesAndRetries()
     {
         var data = new Builder()
