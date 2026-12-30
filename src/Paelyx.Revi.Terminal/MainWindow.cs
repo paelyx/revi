@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using Paelyx.Revi.Application;
 using Wcwidth;
 
@@ -13,30 +14,21 @@ internal sealed class MainWindow(ReadingSession session)
     private bool _canScrollRight;
     private long? _loadingAt;
     private bool _hasContent;
+    private long _renderedTreeVersion = -1;
+    private long _renderedContentVersion = -1;
 
     private int Rows => Math.Max(1, _height - 3);
+    private int ContentRows => session.Preview is not null ? Math.Max(1, Rows - 1) : Rows;
 
-    public bool Handle(ConsoleKey key)
+    public bool Handle(ConsoleKeyInfo key)
     {
-        switch (key)
-        {
-            case ConsoleKey.UpArrow:
-            case ConsoleKey.DownArrow:
-                return session.MoveFile(key == ConsoleKey.UpArrow ? -1 : 1);
-            case ConsoleKey.PageUp:
-            case ConsoleKey.PageDown:
-                var previous = session.FirstLine;
-                session.Scroll(key == ConsoleKey.PageUp ? -Rows : Rows, Rows);
-                return session.FirstLine != previous;
-            case ConsoleKey.LeftArrow when session.FirstColumn > 0:
-                session.ScrollHorizontally(-8);
-                return true;
-            case ConsoleKey.RightArrow when _canScrollRight && session.Preview is not null:
-                session.ScrollHorizontally(8);
-                return true;
-            default:
-                return false;
-        }
+        if (key is { Key: ConsoleKey.D1, Modifiers: ConsoleModifiers.Alt })
+            return session.FocusTree();
+
+        if (session.Focus == SessionFocus.Tree)
+            return HandleTree(key);
+
+        return HandleDocument(key);
     }
 
     public int NextRefresh(long now) => _loadingAt is { } due ? (int)Math.Max(0, due - now) : Timeout.Infinite;
@@ -50,15 +42,20 @@ internal sealed class MainWindow(ReadingSession session)
         if (resized)
         {
             (_width, _height) = (width, height);
-            session.Scroll(0, Rows);
+            session.ActiveTab?.Scroll(0, Rows);
+            session.Preview?.Scroll(0, Math.Max(1, Rows - 1));
             _loadingAt = null;
             _hasContent = false;
+            _renderedTreeVersion = -1;
+            _renderedContentVersion = -1;
             _frame.Clear();
         }
 
         if (width < 32 || height < 4)
         {
             _canScrollRight = false;
+            _renderedTreeVersion = -1;
+            _renderedContentVersion = -1;
             _frame.Write(0, 0, width, TerminalTheme.Text + TerminalText.Clip("Ctrl+Q Quit", width));
             return _frame.Flush();
         }
@@ -68,12 +65,24 @@ internal sealed class MainWindow(ReadingSession session)
         if (resized)
             DrawBorder(left, right);
 
-        DrawTree(left);
-        DrawStatus(width, height - 1);
+        if (resized || _renderedTreeVersion != session.TreeVersion)
+        {
+            _renderedTreeVersion = session.TreeVersion;
+            DrawTree(left);
+            DrawStatus(width, height - 1);
+        }
 
-        // Move the selection immediately. Keep the last complete preview and its own
-        // title together until the next file is ready or a slow read needs feedback.
-        if (_hasContent && session.Preview is null && session.Selected is not null)
+        if (!resized && _renderedContentVersion == session.ContentVersion && _loadingAt is null)
+            return _frame.Flush();
+
+        // Move the selection immediately. Keep the last complete content and its
+        // own header together until the next read is ready or a slow read needs feedback.
+        var isPendingContent = session.DirectoryError is null
+            && !session.IsLoadingDirectory
+            && (session.Preview is { Content: null }
+                || (session.Preview is null && session.ActiveTab is { Content: null }));
+
+        if (_hasContent && isPendingContent)
         {
             _loadingAt ??= now + 40;
             if (now < _loadingAt)
@@ -81,9 +90,58 @@ internal sealed class MainWindow(ReadingSession session)
         }
 
         _loadingAt = null;
-        _hasContent = session.Preview is { Error: null, Lines.Count: > 0 };
-        DrawPreview(left + 2, right);
+        _renderedContentVersion = session.ContentVersion;
+        _hasContent = session.DisplayedContent is { Error: null, Lines.Count: > 0 };
+        DrawTabs(left + 2, right);
+        DrawContent(left + 2, right);
         return _frame.Flush();
+    }
+
+    private bool HandleTree(ConsoleKeyInfo key)
+    {
+        if (key.Modifiers == ConsoleModifiers.Control)
+        {
+            return key.Key switch
+            {
+                ConsoleKey.UpArrow => session.MoveExpandedDirectory(-1),
+                ConsoleKey.DownArrow => session.MoveExpandedDirectory(1),
+                _ => false
+            };
+        }
+
+        if (key.Modifiers != 0)
+            return false;
+
+        return key.Key switch
+        {
+            ConsoleKey.UpArrow => session.MoveSelection(-1),
+            ConsoleKey.DownArrow => session.MoveSelection(1),
+            ConsoleKey.RightArrow => session.ExpandOrEnterSelected(),
+            ConsoleKey.LeftArrow => session.CollapseOrMoveToParent(),
+            ConsoleKey.Spacebar => session.PreviewSelected(),
+            ConsoleKey.Enter => session.OpenSelected(),
+            ConsoleKey.Escape => session.EscapeTree(),
+            ConsoleKey.PageUp => session.Scroll(-ContentRows, ContentRows),
+            ConsoleKey.PageDown => session.Scroll(ContentRows, ContentRows),
+            _ => false
+        };
+    }
+
+    private bool HandleDocument(ConsoleKeyInfo key)
+    {
+        if (key.Modifiers != 0)
+            return false;
+
+        return key.Key switch
+        {
+            ConsoleKey.UpArrow => session.Scroll(-1, ContentRows),
+            ConsoleKey.DownArrow => session.Scroll(1, ContentRows),
+            ConsoleKey.PageUp => session.Scroll(-ContentRows, ContentRows),
+            ConsoleKey.PageDown => session.Scroll(ContentRows, ContentRows),
+            ConsoleKey.LeftArrow when session.FirstColumn > 0 => session.ScrollHorizontally(-8),
+            ConsoleKey.RightArrow when _canScrollRight && session.DisplayedContent is not null => session.ScrollHorizontally(8),
+            _ => false
+        };
     }
 
     private void DrawBorder(int left, int right)
@@ -99,48 +157,257 @@ internal sealed class MainWindow(ReadingSession session)
         }
     }
 
-    private static string Title(string title, int width)
+    private static string Title(string title, int width, string titleStyle)
     {
         var text = TerminalText.Clip(title, width - 4);
-        var line = new string('─', width - UnicodeCalculator.GetWidth(text) - 3);
-        return $"{TerminalTheme.Frame}─{TerminalTheme.Title} {text} {TerminalTheme.Frame}{line}";
+        var line = new string('─', Math.Max(0, width - UnicodeCalculator.GetWidth(text) - 3));
+        return $"{TerminalTheme.Frame}─{titleStyle} {text} {TerminalTheme.Frame}{line}";
     }
 
     private void DrawTree(int width)
     {
         var name = Path.GetFileName(session.Root);
-        _frame.Write(0, 0, width + 2, $"{TerminalTheme.Frame}┌{Title(name.Length == 0 ? session.Root : name, width)}┬");
-        var selected = Math.Max(0, session.SelectedIndex);
-        _treeFirst = Math.Clamp(_treeFirst, Math.Max(0, selected - Rows + 1), selected);
-        _treeFirst = Math.Min(_treeFirst, Math.Max(0, session.Entries.Count - Rows));
+        var titleStyle = session.Focus == SessionFocus.Tree ? TerminalTheme.Directory : TerminalTheme.Title;
+        _frame.Write(0, 0, width + 2, $"{TerminalTheme.Frame}┌{Title(name.Length == 0 ? session.Root : name, width, titleStyle)}┬");
+
+        var rows = session.TreeRows;
+        if (session.SelectedIndex < 0)
+        {
+            _treeFirst = 0;
+        }
+        else
+        {
+            var selected = session.SelectedIndex;
+            _treeFirst = Math.Clamp(_treeFirst, Math.Max(0, selected - Rows + 1), selected);
+            _treeFirst = Math.Min(_treeFirst, Math.Max(0, rows.Count - Rows));
+        }
+
         for (var row = 0; row < Rows; row++)
         {
             var index = _treeFirst + row;
-            if (index >= session.Entries.Count)
+            if (index >= rows.Count)
             {
                 _frame.Write(1, row + 1, width, "");
                 continue;
             }
 
-            var entry = session.Entries[index];
-            var style = entry.IsDirectory ? TerminalTheme.Directory : TerminalTheme.Text;
-            var text = TerminalText.Clip((entry.IsDirectory ? " ▸ " : "   ") + entry.Name, width);
+            var node = rows[index];
+            var indent = node.Depth == 0 ? "" : new string(' ', node.Depth * 2);
+            var marker = !node.Entry.IsDirectory
+                ? "   "
+                : node.IsExpanded
+                    ? " ▾ "
+                    : " ▸ ";
+
+            var (suffix, suffixStyle) = node.Entry.IsDirectory
+                ? node.State switch
+                {
+                    TreeNodeState.Loading => (" (loading)", TerminalTheme.Muted),
+                    TreeNodeState.Expanded when node.IsEmpty => (" (empty)", TerminalTheme.Muted),
+                    TreeNodeState.Collapsed when node.Error is { } dirError => (FormatTreeError(dirError), TerminalTheme.Error),
+                    _ => ("", "")
+                }
+                : ("", "");
+
             if (index == session.SelectedIndex)
             {
-                style = TerminalTheme.Cursor;
-                text += new string(' ', width - UnicodeCalculator.GetWidth(text)) + TerminalTheme.Background;
+                var cursorStyle = session.Focus == SessionFocus.Tree ? TerminalTheme.Cursor : TerminalTheme.InactiveCursor;
+                var text = TerminalText.Clip(indent + marker + node.Entry.Name + suffix, width);
+                var pad = Math.Max(0, width - UnicodeCalculator.GetWidth(text));
+                _frame.Write(1, row + 1, width, cursorStyle + text + new string(' ', pad) + TerminalTheme.Background);
+                continue;
             }
 
-            _frame.Write(1, row + 1, width, style + text);
+            var baseStyle = node.Entry.IsDirectory ? TerminalTheme.Directory : TerminalTheme.Text;
+            var mainText = TerminalText.Clip(indent + marker + node.Entry.Name, width);
+            if (suffix.Length == 0)
+            {
+                _frame.Write(1, row + 1, width, baseStyle + mainText);
+            }
+            else
+            {
+                var remaining = width - UnicodeCalculator.GetWidth(mainText);
+                var suffixText = remaining > 0 ? TerminalText.Clip(suffix, remaining) : "";
+                _frame.Write(
+                    1,
+                    row + 1,
+                    width,
+                    suffixText.Length > 0 ? baseStyle + mainText + suffixStyle + suffixText : baseStyle + mainText);
+            }
         }
     }
 
-    private void DrawPreview(int x, int width)
+    private void DrawTabs(int x, int width)
     {
-        _frame.Write(x, 0, width + 1, Title(session.Selected?.Name ?? "Preview", width) + "┐");
+        var tabs = session.Tabs;
+        if (tabs.Count == 0)
+        {
+            _frame.Write(x, 0, width + 1, TerminalTheme.Frame + new string('─', width) + "┐");
+            return;
+        }
+
+        var labels = BuildTabLabels(tabs);
+        var activeIndex = 0;
+        for (var i = 0; i < tabs.Count; i++)
+        {
+            if (ReferenceEquals(tabs[i], session.ActiveTab))
+            {
+                activeIndex = i;
+                break;
+            }
+        }
+
+        var maxTabsWidth = Math.Max(0, width - 2);
+        var (start, end) = SelectVisibleTabRange(labels, activeIndex, maxTabsWidth);
+
+        var builder = new StringBuilder(width + 64);
+        builder.Append(TerminalTheme.Frame).Append('─');
+        var used = 1;
+
+        if (start > 0 && used + 2 <= width - 1)
+        {
+            builder.Append(TerminalTheme.Muted).Append('…').Append(TerminalTheme.Frame).Append('─');
+            used += 2;
+        }
+
+        var activeStyle = session.Focus == SessionFocus.Document
+            ? TerminalTheme.ActiveTab
+            : TerminalTheme.ActiveTabUnfocused;
+
+        for (var i = start; i <= end; i++)
+        {
+            if (i > start)
+            {
+                if (used + 1 >= width)
+                    break;
+                builder.Append(TerminalTheme.Frame).Append('─');
+                used++;
+            }
+
+            var reserveRight = end < tabs.Count - 1 ? 3 : 1;
+            var available = width - used - reserveRight;
+            if (available <= 2)
+                break;
+
+            var clipped = TerminalText.Clip(labels[i], available - 2);
+            var cellWidth = UnicodeCalculator.GetWidth(clipped) + 2;
+            if (i == activeIndex)
+            {
+                builder.Append(activeStyle).Append(' ').Append(clipped).Append(' ').Append(TerminalTheme.Background);
+            }
+            else
+            {
+                builder.Append(TerminalTheme.Muted).Append(' ').Append(clipped).Append(' ');
+            }
+
+            used += cellWidth;
+        }
+
+        if (end < tabs.Count - 1 && used + 2 <= width)
+        {
+            builder.Append(TerminalTheme.Frame).Append('─').Append(TerminalTheme.Muted).Append('…');
+            used += 2;
+        }
+
+        var trailing = Math.Max(0, width - used);
+        builder.Append(TerminalTheme.Frame).Append('─', trailing).Append('┐');
+        _frame.Write(x, 0, width + 1, builder.ToString());
+    }
+
+    private static string[] BuildTabLabels(IReadOnlyList<DocumentTab> tabs)
+    {
+        if (tabs.Count == 1)
+        {
+            var single = tabs[0];
+            return [single.IsModified ? single.Name + "*" : single.Name];
+        }
+
+        var duplicateNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < tabs.Count; i++)
+        {
+            if (!seen.Add(tabs[i].Name))
+                duplicateNames.Add(tabs[i].Name);
+        }
+
+        var labels = new string[tabs.Count];
+        for (var i = 0; i < tabs.Count; i++)
+        {
+            var tab = tabs[i];
+            var baseName = duplicateNames.Contains(tab.Name) ? tab.RelativePath : tab.Name;
+            labels[i] = tab.IsModified ? baseName + "*" : baseName;
+        }
+
+        return labels;
+    }
+
+    private static (int Start, int End) SelectVisibleTabRange(string[] labels, int activeIndex, int maxWidth)
+    {
+        var widths = new int[labels.Length];
+        var total = 0;
+        for (var i = 0; i < labels.Length; i++)
+        {
+            widths[i] = UnicodeCalculator.GetWidth(labels[i]) + 2;
+            total += widths[i] + (i > 0 ? 1 : 0);
+        }
+
+        if (total <= maxWidth)
+            return (0, labels.Length - 1);
+
+        var start = activeIndex;
+        var end = activeIndex;
+        var used = widths[activeIndex];
+        while (true)
+        {
+            var expanded = false;
+            if (end + 1 < labels.Length)
+            {
+                var nextUsed = used + 1 + widths[end + 1];
+                var overflow = (start > 0 ? 2 : 0) + (end + 1 < labels.Length - 1 ? 2 : 0);
+                if (nextUsed + overflow <= maxWidth)
+                {
+                    end++;
+                    used = nextUsed;
+                    expanded = true;
+                }
+            }
+
+            if (start - 1 >= 0)
+            {
+                var nextUsed = used + 1 + widths[start - 1];
+                var overflow = (start - 1 > 0 ? 2 : 0) + (end < labels.Length - 1 ? 2 : 0);
+                if (nextUsed + overflow <= maxWidth)
+                {
+                    start--;
+                    used = nextUsed;
+                    expanded = true;
+                }
+            }
+
+            if (!expanded)
+                break;
+        }
+
+        return (start, end);
+    }
+
+    private void DrawContent(int x, int width)
+    {
         _canScrollRight = false;
+        var textWidth = width - 2;
         var preview = session.Preview;
-        var error = session.DirectoryError ?? preview?.Error;
+        var tab = session.ActiveTab;
+        var content = session.DisplayedContent;
+        var error = session.DirectoryError ?? content?.Error;
+
+        var startRow = 0;
+        if (session.DirectoryError is null && !session.IsLoadingDirectory && preview is not null)
+        {
+            var banner = TerminalText.Clip($"Preview · {preview.RelativePath}", textWidth);
+            _frame.Write(x + 1, 1, textWidth, TerminalTheme.PreviewBanner + banner);
+            startRow = 1;
+        }
+
         var message = error switch
         {
             ReadError.NotFound => "Path not found.",
@@ -149,41 +416,79 @@ internal sealed class MainWindow(ReadingSession session)
             ReadError.Binary => "Binary file or unsupported encoding.",
             ReadError.TooLarge => "File exceeds the 2 MiB preview limit.",
             _ when session.IsLoadingDirectory => "Loading…",
-            _ when session.Selected is null => "No files in this directory.",
-            _ when preview is null => "Loading…",
-            _ when preview.Lines.Count == 0 => "Empty file.",
+            _ when preview is null && tab is null => null,
+            _ when content is null => "Loading…",
+            _ when content.Lines.Count == 0 => "Empty file.",
             _ => null
         };
 
-        var lines = preview?.Lines ?? [];
+        var lines = content?.Lines ?? [];
+        var hasDocument = session.DirectoryError is null && !session.IsLoadingDirectory && (preview is not null || tab is not null);
         var digits = Math.Max(2, lines.Count.ToString(CultureInfo.InvariantCulture).Length);
-        for (var row = 0; row < Rows; row++)
+
+        for (var row = startRow; row < Rows; row++)
         {
-            var content = "";
-            var index = session.FirstLine + row;
-            if (message is not null && row == 0)
+            var bodyRow = row - startRow;
+            var lineText = "";
+            if (message is not null)
             {
-                var style = error is null ? TerminalTheme.Muted : TerminalTheme.Error;
-                content = style + TerminalText.Clip(message, width - 2);
+                if (bodyRow == 0)
+                {
+                    var style = error is null ? TerminalTheme.Muted : TerminalTheme.Error;
+                    lineText = style + TerminalText.Clip(message, textWidth);
+                }
             }
-            else if (message is null && index < lines.Count)
+            else if (hasDocument)
             {
-                var number = (index + 1).ToString(CultureInfo.InvariantCulture).PadLeft(digits);
-                var text = TerminalText.Slice(lines[index], width - digits - 4, session.FirstColumn, out var clipped);
-                _canScrollRight |= clipped;
-                content = $"{TerminalTheme.Muted}{number}  {TerminalTheme.Text}{text}";
+                var index = session.FirstLine + bodyRow;
+                if (index < lines.Count)
+                {
+                    var number = (index + 1).ToString(CultureInfo.InvariantCulture).PadLeft(digits);
+                    var text = TerminalText.Slice(lines[index], textWidth - digits - 2, session.FirstColumn, out var clipped);
+                    _canScrollRight |= clipped;
+                    lineText = $"{TerminalTheme.Muted}{number}  {TerminalTheme.Text}{text}";
+                }
             }
 
-            _frame.Write(x + 1, row + 1, width - 2, content);
+            _frame.Write(x + 1, row + 1, textWidth, lineText);
         }
     }
 
     private void DrawStatus(int width, int y)
     {
-        const string keys = "↑↓ Files   ←→ Pan   PgUp/PgDn Scroll   Ctrl+Q Quit";
-        var hints = width >= keys.Length + 16 ? keys : "Ctrl+Q Quit";
-        var path = session.Selected?.Path ?? session.Root;
-        _frame.Write(1, y, width - hints.Length - 4, TerminalTheme.Text + TerminalText.Clip(path, width - hints.Length - 4));
-        _frame.Write(width - hints.Length - 1, y, hints.Length, TerminalTheme.Text + hints);
+        var innerWidth = width - 2;
+        var (hints, hintsSlotWidth) = SelectStatusHints(innerWidth);
+        var path = session.Focus == SessionFocus.Document
+            ? session.ActiveTab?.Path ?? session.Selected?.Path ?? session.Root
+            : session.Selected?.Path ?? session.Root;
+
+        var pathWidth = Math.Max(0, innerWidth - hintsSlotWidth - 2);
+        _frame.Write(1, y, pathWidth, TerminalTheme.Text + TerminalText.Clip(path, pathWidth));
+        var paddedHints = hints.Length < hintsSlotWidth
+            ? new string(' ', hintsSlotWidth - hints.Length) + hints
+            : hints;
+        _frame.Write(width - hintsSlotWidth - 1, y, hintsSlotWidth, TerminalTheme.Muted + paddedHints);
     }
+
+    private (string Hints, int SlotWidth) SelectStatusHints(int innerWidth)
+    {
+        const string treeFull = "↑↓ Move   Ctrl+↑↓ Branch   ←→ Fold   Space Preview   Enter Open   Esc Back   Ctrl+Q Quit";
+        const string treeMedium = "↑↓ Move   ←→ Fold   Space Preview   Enter Open   Ctrl+Q Quit";
+        const string docFull = "Alt+1 Tree   ↑↓/PgUp/PgDn Scroll   ←→ Pan   Ctrl+Q Quit";
+        const string docMedium = "Alt+1 Tree   PgUp/PgDn Scroll   ←→ Pan   Ctrl+Q Quit";
+        const string narrow = "Ctrl+Q Quit";
+
+        if (innerWidth >= treeFull.Length + 16)
+            return (session.Focus == SessionFocus.Tree ? treeFull : docFull, treeFull.Length);
+        if (innerWidth >= treeMedium.Length + 12)
+            return (session.Focus == SessionFocus.Tree ? treeMedium : docMedium, treeMedium.Length);
+        return (narrow, narrow.Length);
+    }
+
+    private static string FormatTreeError(ReadError error) => error switch
+    {
+        ReadError.NotFound => " (not found)",
+        ReadError.AccessDenied => " (access denied)",
+        _ => " (read error)"
+    };
 }

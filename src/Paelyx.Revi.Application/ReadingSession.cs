@@ -3,95 +3,573 @@ namespace Paelyx.Revi.Application;
 public sealed class ReadingSession : IDisposable
 {
     private readonly IProjectReader _reader;
-    private CancellationTokenSource _cancellation = new();
-    private Task<DirectoryListing>? _directory;
-    private Task<FilePreview>? _preview;
+    private readonly List<TreeNode> _rootNodes = [];
+    private readonly List<TreeNode> _treeRows = [];
+    private readonly List<int> _expandedRows = [];
+    private readonly List<DocumentTab> _tabs = [];
+    private readonly List<DirectoryRead> _directoryReads = [];
+    private readonly List<TabRead> _tabReads = [];
+    private RootDirectoryRead? _rootRead;
+    private PreviewRead? _previewRead;
+    private Task? _pendingRead;
+    private bool _pendingDirty = true;
+    private long _nextRequestId;
+    private bool _disposed;
 
     public ReadingSession(string startPath, IProjectReader reader)
     {
         ArgumentNullException.ThrowIfNull(reader);
         _reader = reader;
         Root = startPath;
-        _directory = reader.ReadDirectoryAsync(startPath, _cancellation.Token);
+
+        var cts = new CancellationTokenSource();
+        _rootRead = new RootDirectoryRead(reader.ReadDirectoryAsync(startPath, cts.Token), cts);
     }
 
     public string Root { get; private set; }
-    public bool IsLoadingDirectory => _directory is not null;
-    public Task? PendingRead => (Task?)_directory ?? _preview;
+    public bool IsLoadingDirectory => _rootRead is not null;
     public ReadError? DirectoryError { get; private set; }
-    public IReadOnlyList<ProjectEntry> Entries { get; private set; } = [];
+    public SessionFocus Focus { get; private set; } = SessionFocus.Tree;
+    public IReadOnlyList<TreeNode> TreeRows => _treeRows;
     public int SelectedIndex { get; private set; } = -1;
-    public ProjectEntry? Selected => SelectedIndex < 0 ? null : Entries[SelectedIndex];
-    public FilePreview? Preview { get; private set; }
-    public int FirstLine { get; private set; }
-    public int FirstColumn { get; private set; }
+    public TreeNode? SelectedNode => SelectedIndex < 0 ? null : _treeRows[SelectedIndex];
+    public ProjectEntry? Selected => SelectedNode?.Entry;
+    public IReadOnlyList<DocumentTab> Tabs => _tabs;
+    public DocumentTab? ActiveTab { get; private set; }
+    public DocumentPreview? Preview { get; private set; }
+    public FilePreview? DisplayedContent => Preview is not null ? Preview.Content : ActiveTab?.Content;
+    public int FirstLine => Preview?.FirstLine ?? ActiveTab?.FirstLine ?? 0;
+    public int FirstColumn => Preview?.FirstColumn ?? ActiveTab?.FirstColumn ?? 0;
+    public long TreeVersion { get; private set; }
+    public long ContentVersion { get; private set; }
 
-    // Only the UI thread updates the session. Replacing the pending task also
-    // discards late results when a file is selected again (A -> B -> A).
+    public Task? PendingRead
+    {
+        get
+        {
+            if (_pendingDirty)
+            {
+                _pendingRead = BuildPendingRead();
+                _pendingDirty = false;
+            }
+
+            return _pendingRead;
+        }
+    }
+
+    // Only the UI thread updates the session. Request identity and ownership
+    // discard stale directory, tab and preview results, including errors.
     public bool UpdateReads()
     {
         var changed = false;
-        if (_directory is { IsCompleted: true })
+
+        if (_rootRead is { Task.IsCompleted: true } rootRead)
         {
-            var listing = _directory.GetAwaiter().GetResult();
-            _directory = null;
-            Root = listing.Root;
-            Entries = listing.Entries;
-            DirectoryError = listing.Error;
-            var index = FindInitialFile(listing.RequestedFile);
-            if (index >= 0)
-                Select(index);
-            else if (listing.RequestedFile is not null)
-                DirectoryError = ReadError.NotFound;
+            _rootRead = null;
+            _pendingDirty = true;
+            rootRead.Cancellation.Dispose();
+
+            var listing = ExtractDirectoryListing(rootRead.Task, Root);
+            if (listing is not null)
+            {
+                Root = listing.Root;
+                DirectoryError = listing.Error;
+                _rootNodes.Clear();
+                foreach (var entry in listing.Entries)
+                    _rootNodes.Add(new TreeNode(entry, entry.Name, depth: 0, parent: null));
+
+                RebuildTreeRows(preserveSelection: false);
+                if (listing.Error is null)
+                {
+                    var index = FindInitialFile(listing.RequestedFile);
+                    if (index >= 0)
+                    {
+                        SelectedIndex = index;
+                        OpenTabForNode(_treeRows[index], reusePreview: null);
+                    }
+                    else if (listing.RequestedFile is not null)
+                    {
+                        DirectoryError = ReadError.NotFound;
+                    }
+                    else if (_treeRows.Count > 0)
+                    {
+                        SelectedIndex = 0;
+                    }
+                }
+
+                TreeVersion++;
+                ContentVersion++;
+                changed = true;
+            }
+        }
+
+        if (_previewRead is { Task.IsCompleted: true } previewRead)
+        {
+            _previewRead = null;
+            _pendingDirty = true;
+            previewRead.Cancellation.Dispose();
+
+            if (Preview is { } preview
+                && ReferenceEquals(preview, previewRead.Preview)
+                && preview.PendingReadId == previewRead.Id)
+            {
+                var content = ExtractFilePreview(previewRead.Task);
+                if (content is not null)
+                {
+                    preview.ApplyRead(content);
+                    ContentVersion++;
+                    changed = true;
+                }
+            }
+        }
+
+        for (var i = _tabReads.Count - 1; i >= 0; i--)
+        {
+            var tabRead = _tabReads[i];
+            if (!tabRead.Task.IsCompleted)
+                continue;
+
+            _tabReads.RemoveAt(i);
+            _pendingDirty = true;
+            tabRead.Cancellation.Dispose();
+
+            if (tabRead.Tab.PendingReadId != tabRead.Id)
+                continue;
+
+            var content = ExtractFilePreview(tabRead.Task);
+            if (content is null)
+            {
+                tabRead.Tab.ClearPendingRead();
+                continue;
+            }
+
+            tabRead.Tab.ApplyRead(content);
+            var updatedPreview = Preview is { } preview && ReferenceEquals(preview.SourceTab, tabRead.Tab);
+            if (updatedPreview)
+                Preview!.ApplyRead(content);
+
+            if (ReferenceEquals(ActiveTab, tabRead.Tab) || updatedPreview)
+                ContentVersion++;
+
             changed = true;
         }
 
-        // A burst of movement between frames needs only the final file.
-        if (_preview is null && Preview is null && Selected is { } file)
-            _preview = _reader.ReadFileAsync(file.Path, _cancellation.Token);
-
-        if (_preview is { IsCompleted: true })
+        var treeChanged = false;
+        for (var i = _directoryReads.Count - 1; i >= 0; i--)
         {
-            Preview = _preview.GetAwaiter().GetResult();
-            _preview = null;
+            var directoryRead = _directoryReads[i];
+            if (!directoryRead.Task.IsCompleted)
+                continue;
+
+            _directoryReads.RemoveAt(i);
+            _pendingDirty = true;
+            directoryRead.Cancellation.Dispose();
+
+            var node = directoryRead.Node;
+            if (node.State != TreeNodeState.Loading || node.PendingReadId != directoryRead.Id)
+                continue;
+
+            var listing = ExtractDirectoryListing(directoryRead.Task, node.Entry.Path);
+            if (listing is null)
+            {
+                node.Collapse();
+                treeChanged = true;
+                continue;
+            }
+
+            var error = listing.Error ?? (listing.RequestedFile is not null ? ReadError.ReadFailed : null);
+            if (error is { } readError)
+                node.Fail(readError);
+            else
+                node.ApplyChildren(listing.Entries);
+
+            treeChanged = true;
+        }
+
+        if (treeChanged)
+        {
+            RebuildTreeRows(preserveSelection: true);
+            TreeVersion++;
             changed = true;
         }
 
         return changed;
     }
 
-    public bool MoveFile(int direction)
+    public bool FocusTree()
     {
-        if (SelectedIndex < 0)
+        if (Focus == SessionFocus.Tree)
             return false;
 
-        var index = SelectedIndex + Math.Sign(direction);
-        if (index < 0 || index >= Entries.Count || index == SelectedIndex || Entries[index].IsDirectory)
-            return false;
-
-        Select(index);
+        Focus = SessionFocus.Tree;
+        TreeVersion++;
+        ContentVersion++;
         return true;
     }
 
-    public void Scroll(int delta, int rows)
+    public bool MoveSelection(int direction)
     {
-        var last = Math.Max(0, (Preview?.Lines.Count ?? 0) - rows);
-        var line = Math.Clamp(FirstLine + delta, 0, last);
-        if (line != FirstLine)
-            FirstColumn = 0;
-        FirstLine = line;
+        if (SelectedIndex < 0 || direction == 0)
+            return false;
+
+        var index = SelectedIndex + Math.Sign(direction);
+        if (index < 0 || index >= _treeRows.Count || index == SelectedIndex)
+            return false;
+
+        SelectedIndex = index;
+        TreeVersion++;
+        return true;
     }
 
-    public void ScrollHorizontally(int columns) => FirstColumn = Math.Max(0, FirstColumn + columns);
+    public bool MoveExpandedDirectory(int direction)
+    {
+        if (SelectedIndex < 0 || direction == 0 || _expandedRows.Count == 0)
+            return false;
+
+        var pos = _expandedRows.BinarySearch(SelectedIndex);
+        int target;
+        if (direction < 0)
+        {
+            var insertAt = pos >= 0 ? pos : ~pos;
+            if (insertAt == 0)
+                return false;
+            target = _expandedRows[insertAt - 1];
+        }
+        else
+        {
+            var nextIndex = pos >= 0 ? pos + 1 : ~pos;
+            if (nextIndex >= _expandedRows.Count)
+                return false;
+            target = _expandedRows[nextIndex];
+        }
+
+        if (target == SelectedIndex)
+            return false;
+
+        SelectedIndex = target;
+        TreeVersion++;
+        return true;
+    }
+
+    public bool ExpandOrEnterSelected()
+    {
+        if (SelectedNode is not { Entry.IsDirectory: true } node)
+            return false;
+
+        if (node.State == TreeNodeState.Collapsed)
+        {
+            var id = ++_nextRequestId;
+            var cts = new CancellationTokenSource();
+            node.MarkLoading(id);
+            var task = _reader.ReadDirectoryAsync(node.Entry.Path, cts.Token);
+            _directoryReads.Add(new DirectoryRead(id, node, task, cts));
+            _pendingDirty = true;
+            RebuildTreeRows(preserveSelection: true);
+            TreeVersion++;
+            return true;
+        }
+
+        if (node.State == TreeNodeState.Expanded && node.Children.Count > 0)
+        {
+            SelectedIndex = node.Children[0].RowIndex;
+            TreeVersion++;
+            return true;
+        }
+
+        return false;
+    }
+
+    public bool CollapseOrMoveToParent()
+    {
+        if (SelectedNode is not { } node)
+            return false;
+
+        if (node.Entry.IsDirectory && node.IsExpanded)
+        {
+            CancelSubtreeReads(node);
+            node.Collapse();
+            RebuildTreeRows(preserveSelection: true);
+            TreeVersion++;
+            return true;
+        }
+
+        if (node.Parent is { RowIndex: >= 0 } parent)
+        {
+            SelectedIndex = parent.RowIndex;
+            TreeVersion++;
+            return true;
+        }
+
+        return false;
+    }
+
+    public bool PreviewSelected()
+    {
+        if (SelectedNode is not { Entry.IsDirectory: false } node)
+            return false;
+
+        CancelPreviewRead();
+
+        var existingTab = FindTab(node.Entry.Path);
+        if (existingTab is not null)
+        {
+            Preview = existingTab.Content is not null
+                ? new DocumentPreview(node.Entry.Name, node.Entry.Path, node.RelativePath, existingTab.Content, sourceTab: null, BumpContentVersion)
+                : new DocumentPreview(node.Entry.Name, node.Entry.Path, node.RelativePath, content: null, sourceTab: existingTab, BumpContentVersion);
+        }
+        else
+        {
+            var id = ++_nextRequestId;
+            var preview = new DocumentPreview(node.Entry.Name, node.Entry.Path, node.RelativePath, content: null, sourceTab: null, BumpContentVersion);
+            preview.MarkLoading(id);
+            var cts = new CancellationTokenSource();
+            var task = _reader.ReadFileAsync(node.Entry.Path, cts.Token);
+            _previewRead = new PreviewRead(id, preview, task, cts);
+            _pendingDirty = true;
+            Preview = preview;
+        }
+
+        ContentVersion++;
+        return true;
+    }
+
+    public bool OpenSelected()
+    {
+        if (SelectedNode is not { Entry.IsDirectory: false } node)
+            return false;
+
+        var previousPreview = Preview;
+        ClearPreview();
+        OpenTabForNode(node, previousPreview);
+        Focus = SessionFocus.Document;
+        TreeVersion++;
+        ContentVersion++;
+        return true;
+    }
+
+    public bool EscapeTree()
+    {
+        var changed = ClearPreview();
+        if (ActiveTab is not null && Focus != SessionFocus.Document)
+        {
+            Focus = SessionFocus.Document;
+            TreeVersion++;
+            changed = true;
+        }
+
+        if (changed)
+            ContentVersion++;
+
+        return changed;
+    }
+
+    public bool Scroll(int delta, int rows)
+    {
+        if (Preview is not null)
+            return Preview.Scroll(delta, rows);
+
+        if (ActiveTab is not null)
+            return ActiveTab.Scroll(delta, rows);
+
+        return false;
+    }
+
+    public bool ScrollHorizontally(int columns)
+    {
+        if (Preview is not null)
+            return Preview.ScrollHorizontally(columns);
+
+        if (ActiveTab is not null)
+            return ActiveTab.ScrollHorizontally(columns);
+
+        return false;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        if (_rootRead is not null)
+        {
+            CancelAndDispose(_rootRead.Cancellation);
+            _rootRead = null;
+        }
+
+        CancelPreviewRead();
+
+        foreach (var tabRead in _tabReads)
+            CancelAndDispose(tabRead.Cancellation);
+        _tabReads.Clear();
+
+        foreach (var directoryRead in _directoryReads)
+            CancelAndDispose(directoryRead.Cancellation);
+        _directoryReads.Clear();
+
+        _pendingRead = null;
+        _pendingDirty = false;
+    }
+
+    private void OpenTabForNode(TreeNode node, DocumentPreview? reusePreview)
+    {
+        var existing = FindTab(node.Entry.Path);
+        if (existing is not null)
+        {
+            ActiveTab = existing;
+            return;
+        }
+
+        var tab = new DocumentTab(
+            node.Entry.Name,
+            node.Entry.Path,
+            node.RelativePath,
+            OnTabBufferChanged,
+            BumpContentVersion);
+        _tabs.Add(tab);
+        ActiveTab = tab;
+
+        if (reusePreview is { Content: { Error: null } ready }
+            && string.Equals(reusePreview.Path, node.Entry.Path, StringComparison.Ordinal))
+        {
+            tab.ApplyRead(ready);
+            return;
+        }
+
+        var id = ++_nextRequestId;
+        var cts = new CancellationTokenSource();
+        tab.MarkLoading(id);
+        var task = _reader.ReadFileAsync(tab.Path, cts.Token);
+        _tabReads.Add(new TabRead(id, tab, task, cts));
+        _pendingDirty = true;
+    }
+
+    private DocumentTab? FindTab(string fullPath)
+    {
+        for (var i = 0; i < _tabs.Count; i++)
+        {
+            if (string.Equals(_tabs[i].Path, fullPath, StringComparison.Ordinal))
+                return _tabs[i];
+        }
+
+        return null;
+    }
+
+    private void OnTabBufferChanged(DocumentTab tab)
+    {
+        for (var i = _tabReads.Count - 1; i >= 0; i--)
+        {
+            if (!ReferenceEquals(_tabReads[i].Tab, tab))
+                continue;
+
+            CancelAndDispose(_tabReads[i].Cancellation);
+            _tabReads.RemoveAt(i);
+            _pendingDirty = true;
+        }
+
+        if (Preview is { } preview && ReferenceEquals(preview.SourceTab, tab) && tab.Content is not null)
+            preview.ApplyRead(tab.Content);
+
+        ContentVersion++;
+    }
+
+    private void BumpContentVersion() => ContentVersion++;
+
+    private bool ClearPreview()
+    {
+        var hadPreview = Preview is not null || _previewRead is not null;
+        CancelPreviewRead();
+        Preview = null;
+        return hadPreview;
+    }
+
+    private void CancelPreviewRead()
+    {
+        if (_previewRead is null)
+            return;
+
+        CancelAndDispose(_previewRead.Cancellation);
+        _previewRead = null;
+        _pendingDirty = true;
+    }
+
+    private void CancelSubtreeReads(TreeNode root)
+    {
+        for (var i = _directoryReads.Count - 1; i >= 0; i--)
+        {
+            if (!IsSameOrDescendant(_directoryReads[i].Node, root))
+                continue;
+
+            CancelAndDispose(_directoryReads[i].Cancellation);
+            _directoryReads.RemoveAt(i);
+            _pendingDirty = true;
+        }
+    }
+
+    private static bool IsSameOrDescendant(TreeNode node, TreeNode ancestor)
+    {
+        for (var current = node; current is not null; current = current.Parent)
+        {
+            if (ReferenceEquals(current, ancestor))
+                return true;
+        }
+
+        return false;
+    }
+
+    private void RebuildTreeRows(bool preserveSelection)
+    {
+        var selected = preserveSelection ? SelectedNode : null;
+
+        for (var i = 0; i < _treeRows.Count; i++)
+            _treeRows[i].RowIndex = -1;
+
+        _treeRows.Clear();
+        _expandedRows.Clear();
+
+        for (var i = 0; i < _rootNodes.Count; i++)
+            AppendVisibleNodes(_rootNodes[i]);
+
+        if (preserveSelection && selected is not null)
+        {
+            if (selected.RowIndex >= 0)
+                SelectedIndex = selected.RowIndex;
+            else if (_treeRows.Count > 0)
+                SelectedIndex = Math.Clamp(SelectedIndex, 0, _treeRows.Count - 1);
+            else
+                SelectedIndex = -1;
+        }
+        else if (_treeRows.Count == 0)
+        {
+            SelectedIndex = -1;
+        }
+    }
+
+    private void AppendVisibleNodes(TreeNode node)
+    {
+        var rowIndex = _treeRows.Count;
+        node.RowIndex = rowIndex;
+        _treeRows.Add(node);
+
+        if (node.Entry.IsDirectory && node.IsExpanded)
+            _expandedRows.Add(rowIndex);
+
+        if (node.State == TreeNodeState.Expanded)
+        {
+            var children = node.Children;
+            for (var i = 0; i < children.Count; i++)
+                AppendVisibleNodes(children[i]);
+        }
+    }
 
     private int FindInitialFile(string? requested)
     {
         var target = requested ?? "README.md";
         var first = -1;
         var ignoreCase = -1;
-        for (var i = 0; i < Entries.Count; i++)
+        for (var i = 0; i < _treeRows.Count; i++)
         {
-            var entry = Entries[i];
+            var entry = _treeRows[i].Entry;
             if (entry.IsDirectory)
                 continue;
             if (entry.Name.Equals(target, StringComparison.Ordinal))
@@ -101,28 +579,87 @@ public sealed class ReadingSession : IDisposable
             if (first < 0)
                 first = i;
         }
+
         return ignoreCase >= 0 ? ignoreCase : requested is null ? first : -1;
     }
 
-    private void Select(int index)
+    private Task? BuildPendingRead()
     {
-        if (_preview is not null)
+        var count = (_rootRead is not null ? 1 : 0)
+            + (_previewRead is not null ? 1 : 0)
+            + _tabReads.Count
+            + _directoryReads.Count;
+
+        if (count == 0)
+            return null;
+
+        if (count == 1)
         {
-            _cancellation.Cancel();
-            _cancellation.Dispose();
-            _cancellation = new();
-            _preview = null;
+            if (_rootRead is not null)
+                return _rootRead.Task;
+            if (_previewRead is not null)
+                return _previewRead.Task;
+            if (_tabReads.Count == 1)
+                return _tabReads[0].Task;
+            return _directoryReads[0].Task;
         }
 
-        SelectedIndex = index;
-        FirstLine = 0;
-        FirstColumn = 0;
-        Preview = null;
+        var tasks = new Task[count];
+        var index = 0;
+        if (_rootRead is not null)
+            tasks[index++] = _rootRead.Task;
+        if (_previewRead is not null)
+            tasks[index++] = _previewRead.Task;
+        for (var i = 0; i < _tabReads.Count; i++)
+            tasks[index++] = _tabReads[i].Task;
+        for (var i = 0; i < _directoryReads.Count; i++)
+            tasks[index++] = _directoryReads[i].Task;
+
+        return Task.WhenAny(tasks);
     }
 
-    public void Dispose()
+    private static DirectoryListing? ExtractDirectoryListing(Task<DirectoryListing> task, string path)
     {
-        _cancellation.Cancel();
-        _cancellation.Dispose();
+        if (task.IsCanceled)
+            return null;
+
+        if (task.IsFaulted)
+        {
+            _ = task.Exception;
+            return new DirectoryListing(path, [], Error: ReadError.ReadFailed);
+        }
+
+        return task.Result;
     }
+
+    private static FilePreview? ExtractFilePreview(Task<FilePreview> task)
+    {
+        if (task.IsCanceled)
+            return null;
+
+        if (task.IsFaulted)
+        {
+            _ = task.Exception;
+            return new FilePreview([], ReadError.ReadFailed);
+        }
+
+        return task.Result;
+    }
+
+    private static void CancelAndDispose(CancellationTokenSource cancellation)
+    {
+        try
+        {
+            cancellation.Cancel();
+        }
+        finally
+        {
+            cancellation.Dispose();
+        }
+    }
+
+    private sealed record RootDirectoryRead(Task<DirectoryListing> Task, CancellationTokenSource Cancellation);
+    private sealed record DirectoryRead(long Id, TreeNode Node, Task<DirectoryListing> Task, CancellationTokenSource Cancellation);
+    private sealed record TabRead(long Id, DocumentTab Tab, Task<FilePreview> Task, CancellationTokenSource Cancellation);
+    private sealed record PreviewRead(long Id, DocumentPreview Preview, Task<FilePreview> Task, CancellationTokenSource Cancellation);
 }

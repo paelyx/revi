@@ -36,20 +36,32 @@ def fixture(data, stress, unicode):
         path.write_bytes(content)
 
 
-def series(baseline, stress, unicode, candidate_first):
+def tree_fixture(data):
+    data.mkdir(parents=True)
+    (data / "README.md").write_text("Root readme line 001\r\nRoot readme line 002\r\n", encoding="utf8")
+    for b in range(1, 6):
+        branch = data / f"dir-{b:02}"
+        branch.mkdir()
+        for f in range(1, 121):
+            lines = [f"Branch {b:02} file {f:03} line {n:03} - sample tree document." for n in range(1, 41)]
+            (branch / f"file-{f:03}.txt").write_text("\r\n".join(lines), encoding="utf8")
+
+
+def series(baseline, stress, unicode, tree, candidate_first):
     folder = ROOT / "artifacts/measurements" / uuid.uuid4().hex[:12]
     folder.mkdir(parents=True)
     print(folder, flush=True)
     apps = {}
-    if baseline:
+    if baseline and not tree:
         apps["baseline"] = str(baseline.resolve(strict=True))
     apps["revi"] = str(HOST.resolve(strict=True))
-    if not stress and not unicode:
+    if not stress and not unicode and not tree:
         apps["yazi"] = shutil.which("yazi")
     versions = {exe: sp.check_output([exe, "--version"], text=True).strip()
                 for exe in ("wezterm", "dotnet", "pwsh", "yazi") if exe != "yazi" or "yazi" in apps}
     versions["stress"] = stress
     versions["unicode"] = unicode
+    versions["tree"] = tree
     versions["commit"] = sp.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     versions["dirty"] = bool(sp.check_output(["git", "status", "--porcelain"], cwd=ROOT))
     versions["assembly_sha256"] = {
@@ -57,13 +69,16 @@ def series(baseline, stress, unicode, candidate_first):
               for dll in sorted(Path(exe).parent.glob("Paelyx.Revi.*.dll"))}
         for app, exe in apps.items() if app != "yazi"}
     order = list(apps)
-    if baseline and candidate_first:
+    if baseline and candidate_first and not tree:
         order[:2] = ["revi", "baseline"]
     versions["runs"] = order + order[::-1]
     versions["apps"] = apps
     with tempfile.TemporaryDirectory(prefix="revi-bench-") as tmp:
         data = Path(tmp) / "fixture/data"
-        fixture(data, stress, unicode)
+        if tree:
+            tree_fixture(data)
+        else:
+            fixture(data, stress, unicode)
         versions["data_dir"] = str(data)
         (folder / "versions.json").write_text(json.dumps(versions, indent=2))
         sp.run(["wezterm", "--config", "initial_cols=293", "--config", "initial_rows=69",
@@ -76,9 +91,18 @@ def record(folder):
     versions = json.loads((folder / "versions.json").read_text())
     for i, app in enumerate(versions["runs"], 1):
         prefix = folder / f"{app}-{i}"
+        flags = []
+        if versions.get("unicode"):
+            flags.append("--unicode")
+        if versions.get("stress"):
+            flags.append("--stress")
+        if versions.get("tree"):
+            flags.append("--tree")
+        if app == "revi":
+            flags.append("--manual")
         sp.run(["wezterm", "record", "-o", str(prefix.with_suffix(".cast")),
                 "--cwd", versions["data_dir"], "--", sys.executable, __file__,
-                "--feed", str(prefix), versions["apps"][app], *(["--unicode"] if versions["unicode"] else [])], check=True)
+                "--feed", str(prefix), versions["apps"][app], *flags], check=True)
         if not prefix.with_suffix(".json").exists():
             raise RuntimeError(f"No data for {prefix}")
 
@@ -122,7 +146,7 @@ def until(stamp):
     time.sleep(max(0, stamp - time.perf_counter()))
 
 
-def extra_keys():
+def extra_keys_auto():
     # Reverse within the viewport, then exercise the last page and horizontal panning.
     commands = [(38, 72)] * 60 + [(34, 81), (39, 77), (37, 75), (33, 73)] * 5
     stamps = []
@@ -132,7 +156,99 @@ def extra_keys():
     return stamps
 
 
-def feed(prefix, exe, unicode):
+def feed_tree(prefix, exe):
+    start = time.perf_counter()
+    p = sp.Popen([exe])
+    try:
+        until(start + 2.5)
+        if p.poll() is not None:
+            raise RuntimeError(f"{exe} exited during startup ({p.returncode})")
+        a = marker(0)
+        time.sleep(.12)
+
+        # Startup selects README.md (row 5). Move up 5 rows to dir-01 (row 0).
+        for _ in range(5):
+            t = key(38, 72)
+            until(t + .05)
+        time.sleep(.1)
+
+        # Expand 4 wide branches (120 files each) sequentially, measuring each expand.
+        expands = []
+        for b in range(1, 5):
+            t = key(39, 77)  # Right -> expand dir-0b
+            expands.append({"branch": b, "stamp": t})
+            until(t + .35)
+            if b < 4:
+                # Move past all 120 children + 1 to reach dir-0(b+1)
+                for _ in range(121):
+                    mt = key(40, 80)
+                    until(mt + .008)
+                time.sleep(.1)
+
+        # Currently on dir-04 (expanded, 4 wide branches at rows 0, 121, 242, 363).
+        # Hold Ctrl+Up / Ctrl+Down at 30 Hz across 120-file gaps (5 cycles = 30 jumps).
+        busy = [sample(p)]
+        branch_jumps = []
+        jump_start = time.perf_counter() + .05
+        step = 0
+        for _ in range(5):
+            for target in (3, 2, 1):
+                until(jump_start + step / 30)
+                t = key(38, 72, 0, 264)  # Ctrl+Up
+                branch_jumps.append({"target": target, "stamp": t})
+                step += 1
+            for target in (2, 3, 4):
+                until(jump_start + step / 30)
+                t = key(40, 80, 0, 264)  # Ctrl+Down
+                branch_jumps.append({"target": target, "stamp": t})
+                step += 1
+        until(branch_jumps[-1]["stamp"] + .15)
+        busy.append(sample(p))
+        time.sleep(.2)
+
+        # Enter dir-04 -> file-001.txt, press Space to preview
+        key(39, 77)
+        time.sleep(.1)
+        space_stamp = key(32, 57, 32, 0)
+        until(space_stamp + .3)
+
+        # Move to file-002.txt, press Enter to open tab & focus document
+        key(40, 80)
+        time.sleep(.1)
+        enter_stamp = key(13, 28, 13, 0)
+        until(enter_stamp + .3)
+
+        # Press Alt+1 to return to tree, move up to file-001.txt, Space preview, then Esc back to file-002.txt
+        key(49, 2, 0, 2)  # Alt+1
+        time.sleep(.1)
+        key(38, 72)
+        time.sleep(.1)
+        space2_stamp = key(32, 57, 32, 0)
+        until(space2_stamp + .3)
+        esc_stamp = key(27, 1, 27, 0)
+        until(esc_stamp + .3)
+
+        b_mark = marker(1)
+        time.sleep(.3)
+        steady = [sample(p)]
+        time.sleep(2)
+        steady.append(sample(p))
+        peak, settled = working_set(p)
+        key(81, 16, 17, 8)  # Ctrl+Q
+        p.wait(timeout=4)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    payload = dict(
+        exe=exe, mode="tree", markers=[a, b_mark], busy=busy, steady=steady, exit=p.returncode,
+        peak_bytes=peak, settled_bytes=settled, expands=expands, branch_jumps=branch_jumps,
+        space=space_stamp, enter=enter_stamp, space2=space2_stamp, esc=esc_stamp,
+    )
+    prefix.with_suffix(".json").write_text(json.dumps(payload, indent=2))
+
+
+def feed(prefix, exe, unicode, stress, manual):
     start = time.perf_counter()
     p = sp.Popen([exe])
     try:
@@ -154,9 +270,45 @@ def feed(prefix, exe, unicode):
         until(keys[-1] + .12)
         busy.append(sample(p))
         until(keys[-1] + .6)
-        extra = extra_keys() if unicode else []
-        if extra:
+
+        preview_triggers = []
+        stress_moves = []
+        extra = []
+        up_keys = []
+        open_trigger = None
+        page_keys = []
+
+        if manual:
+            # Explicit Space on 146 to measure preview latency in Mode A.
+            t = key(32, 57, 32, 0)
+            preview_triggers.append({"file": 146, "stamp": t})
+            until(t + (.4 if stress else .3))
+            if stress:
+                for file_num in (147, 148):
+                    mt = key(40, 80)
+                    stress_moves.append({"file": file_num, "stamp": mt})
+                    until(mt + .12)
+                    pt = key(32, 57, 32, 0)
+                    preview_triggers.append({"file": file_num, "stamp": pt})
+                    until(pt + .35)
+            elif unicode:
+                for _ in range(60):
+                    t = key(38, 72)
+                    up_keys.append(t)
+                    until(t + 1/30)
+                until(up_keys[-1] + .15)
+                ot = key(13, 28, 13, 0)  # Enter on 086
+                open_trigger = {"file": 86, "stamp": ot}
+                until(ot + .35)
+                for vk, scan in [(34, 81), (39, 77), (37, 75), (33, 73)] * 5:
+                    pt = key(vk, scan)
+                    page_keys.append(pt)
+                    until(pt + .1)
+                until(page_keys[-1] + .6)
+        elif unicode:
+            extra = extra_keys_auto()
             until(extra[-1] + .6)
+
         b = marker(1)
         time.sleep(.5)
         steady = [sample(p)]
@@ -172,14 +324,22 @@ def feed(prefix, exe, unicode):
         if p.poll() is None:
             p.kill()
             p.wait()
-    payload = dict(exe=exe, keys=keys, markers=[a, b], steady=steady, busy=busy, exit=p.returncode,
-                   peak_bytes=peak, settled_bytes=settled, extra=extra)
+    payload = dict(
+        exe=exe, mode="manual" if manual else "auto", keys=keys, markers=[a, b],
+        steady=steady, busy=busy, exit=p.returncode, peak_bytes=peak, settled_bytes=settled,
+        extra=extra, preview_triggers=preview_triggers, stress_moves=stress_moves,
+        up_keys=up_keys, open_trigger=open_trigger, page_keys=page_keys,
+    )
     prefix.with_suffix(".json").write_text(json.dumps(payload, indent=2))
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--feed"]:
-        feed(Path(sys.argv[2]), sys.argv[3], "--unicode" in sys.argv[4:])
+        flags = set(sys.argv[4:])
+        if "--tree" in flags:
+            feed_tree(Path(sys.argv[2]), sys.argv[3])
+        else:
+            feed(Path(sys.argv[2]), sys.argv[3], "--unicode" in flags, "--stress" in flags, "--manual" in flags)
     elif sys.argv[1:2] == ["--record"]:
         record(Path(sys.argv[2]))
     else:
@@ -189,5 +349,6 @@ if __name__ == "__main__":
         mode = parser.add_mutually_exclusive_group()
         mode.add_argument("--stress", action="store_true", help="Revi only, with large, binary and oversized files")
         mode.add_argument("--unicode", action="store_true", help="Revi only, with long lines, Up, paging and panning")
+        mode.add_argument("--tree", action="store_true", help="Revi only, wide branch expand, Ctrl+Up/Down, Space, Enter and Esc")
         args = parser.parse_args()
-        series(args.baseline, args.stress, args.unicode, args.candidate_first)
+        series(args.baseline, args.stress, args.unicode, args.tree, args.candidate_first)

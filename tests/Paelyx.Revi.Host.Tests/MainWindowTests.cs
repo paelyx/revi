@@ -7,24 +7,72 @@ namespace Paelyx.Revi.Host.Tests;
 public sealed class MainWindowTests
 {
     [Fact]
-    public void Render_OnlyRewritesChangedRowsAndErasesThePreviousPreview()
+    public void Render_MovingInTreeDoesNotRedrawRightPaneAndSpaceRendersPreviewBannerAndErasesOldRows()
     {
-        var data = new Builder().WithFile("A.txt", "first", "obsolete").WithFile("B.txt", "second").WithFile("C.txt");
+        var data = new Builder().WithFile("A.txt", "first", "middle", "obsolete").WithFile("B.txt", "second").WithFile("C.txt");
         using var session = Prepare(data);
         var window = new MainWindow(session);
         window.Render(80, 10);
         Assert.Empty(window.Render(80, 10));
 
-        window.Handle(ConsoleKey.DownArrow);
+        // Moving in tree updates only tree + status, leaving right pane untouched
+        Assert.True(window.Handle(Key(ConsoleKey.DownArrow)));
         session.UpdateReads();
-        var changes = window.Render(80, 10);
+        var moveOnly = window.Render(80, 10);
 
-        Assert.Contains(TerminalTheme.Cursor + "   B.txt", changes);
-        Assert.Contains("second", changes);
-        Assert.Contains("\e[3;20H\e[59X", changes);
-        Assert.DoesNotContain("C.txt", changes);
-        Assert.DoesNotContain("\e[2J", changes);
+        Assert.Contains(TerminalTheme.Cursor + "   B.txt", moveOnly);
+        Assert.DoesNotContain("second", moveOnly);
+        Assert.DoesNotContain("\e[2;20H", moveOnly);
+        Assert.DoesNotContain("C.txt", moveOnly);
+        Assert.DoesNotContain("\e[2J", moveOnly);
         Assert.Empty(window.Render(80, 10));
+
+        // Pressing Space renders Preview · B.txt below tabs and erases obsolete row from A.txt
+        Assert.True(window.Handle(Key(ConsoleKey.Spacebar)));
+        session.UpdateReads();
+        var previewFrame = window.Render(80, 10);
+
+        Assert.Contains("Preview · B.txt", previewFrame);
+        Assert.Contains("second", previewFrame);
+        Assert.Contains("\e[4;20H\e[59X", previewFrame);
+        Assert.Empty(window.Render(80, 10));
+    }
+
+    [Fact]
+    public void Render_TabsStayVisibleWithModifiedMarkerAndPreviewBannerPersistsAcrossTreeMoves()
+    {
+        var data = new Builder().WithFile("A.cs", "a1").WithFile("B.cs", "b1").WithFile("C.cs", "c1");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        window.Render(80, 10);
+
+        session.ActiveTab!.SetBuffer(["a edited"], isModified: true);
+        var modifiedFrame = window.Render(80, 10);
+        Assert.Contains("A.cs*", modifiedFrame);
+
+        window.Handle(Key(ConsoleKey.DownArrow)); // B.cs
+        window.Handle(Key(ConsoleKey.Spacebar));
+        session.UpdateReads();
+        var previewB = window.Render(80, 10);
+        Assert.Contains("Preview · B.cs", previewB);
+        Assert.Contains("b1", previewB);
+        Assert.Single(session.Tabs);
+        Assert.DoesNotContain("\e[1;19H", previewB); // tab bar unchanged, no temporary tab created
+
+        // Move to C.cs -> right pane not redrawn; Preview · B.cs remains on screen
+        window.Handle(Key(ConsoleKey.DownArrow)); // C.cs
+        session.UpdateReads();
+        var moveToC = window.Render(80, 10);
+        Assert.Contains(TerminalTheme.Cursor + "   C.cs", moveToC);
+        Assert.DoesNotContain("Preview · C.cs", moveToC);
+        Assert.DoesNotContain("c1", moveToC);
+
+        // Esc returns focus to Document showing modified A.cs
+        Assert.True(window.Handle(Key(ConsoleKey.Escape)));
+        var backToA = window.Render(80, 10);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.Contains("a edited", backToA);
+        Assert.Contains(TerminalTheme.ActiveTab + " A.cs* ", backToA);
     }
 
     [Fact]
@@ -34,43 +82,52 @@ public sealed class MainWindowTests
         using var session = Prepare(data);
         var window = new MainWindow(session);
         window.Render(50, 5);
-        window.Handle(ConsoleKey.PageDown);
+        window.Handle(Key(ConsoleKey.Enter)); // focus document
+        window.Handle(Key(ConsoleKey.PageDown));
         Assert.Contains("three", window.Render(50, 5));
         Assert.Contains("Ctrl+Q Quit", window.Render(20, 5));
 
         var restored = window.Render(80, 10);
 
         Assert.Equal(0, session.FirstLine);
-        Assert.Contains(TerminalTheme.Cursor + "   A.txt", restored);
+        Assert.Contains("A.txt", restored);
         Assert.Contains("one", restored);
         Assert.Contains("four", restored);
     }
 
     [Fact]
-    public void Handle_MovingDuringSlowRead_RendersLatestFileWithoutWaitingForPreviousResult()
+    public void Handle_SlowSpacePreview_KeepsPreviousContentFor40MsThenShowsLoadingAndUpdatesOnCompletion()
     {
-        var data = new Builder().WithFile("A.txt", new string('a', 100)).WithPendingFile("B.txt").WithFile("C.txt", "ready");
+        var data = new Builder()
+            .WithFile("A.txt", new string('a', 100))
+            .WithPendingFile("B.txt")
+            .WithFile("C.txt", "ready");
         using var session = Prepare(data);
         var window = new MainWindow(session);
         window.Render(80, 10);
-        window.Handle(ConsoleKey.DownArrow);
-        window.Handle(ConsoleKey.RightArrow);
+
+        window.Handle(Key(ConsoleKey.DownArrow)); // B.txt
+        window.Handle(Key(ConsoleKey.Spacebar));
         session.UpdateReads();
-        var selection = window.Render(80, 10, now: 100);
-        Assert.Contains(TerminalTheme.Cursor + "   B.txt", selection);
-        Assert.DoesNotContain("Loading…", selection);
-        Assert.DoesNotContain("\e[2;20H", selection);
-        Assert.Equal(0, session.FirstColumn);
+
+        var immediate = window.Render(80, 10, now: 100);
+        Assert.Contains(TerminalTheme.Cursor + "   B.txt", immediate);
+        Assert.DoesNotContain("Loading…", immediate);
+        Assert.DoesNotContain("Preview · B.txt", immediate);
         Assert.Equal(40, window.NextRefresh(100));
         Assert.Empty(window.Render(80, 10, now: 139, changed: false));
+
         var loading = window.Render(80, 10, now: 140, changed: false);
+        Assert.Contains("Preview · B.txt", loading);
         Assert.Contains("Loading…", loading);
         Assert.Equal(Timeout.Infinite, window.NextRefresh(140));
 
-        window.Handle(ConsoleKey.DownArrow);
+        window.Handle(Key(ConsoleKey.DownArrow)); // C.txt
+        window.Handle(Key(ConsoleKey.Spacebar));
         session.UpdateReads();
         var latest = window.Render(80, 10);
 
+        Assert.Contains("Preview · C.txt", latest);
         Assert.Contains("ready", latest);
         data.Pending.SetResult(new([], ReadError.AccessDenied));
         session.UpdateReads();
@@ -78,26 +135,124 @@ public sealed class MainWindowTests
     }
 
     [Fact]
-    public void Render_FastRead_UpdatesTitleAndTextTogetherWithoutLoadingFrame()
+    public void Render_FastPreviewRead_UpdatesBannerAndTextTogetherWithoutLoadingFrame()
     {
         var data = new Builder().WithFile("A.txt", "before").WithPendingFile("B.txt");
         using var session = Prepare(data);
         var window = new MainWindow(session);
         window.Render(80, 10);
-        window.Handle(ConsoleKey.DownArrow);
+
+        window.Handle(Key(ConsoleKey.DownArrow));
+        window.Handle(Key(ConsoleKey.Spacebar));
         session.UpdateReads();
-        var selection = window.Render(80, 10, now: 20);
-        Assert.DoesNotContain(TerminalTheme.Title + " B.txt ", selection);
-        Assert.DoesNotContain("Loading…", selection);
+        var waiting = window.Render(80, 10, now: 20);
+        Assert.DoesNotContain("Preview · B.txt", waiting);
+        Assert.DoesNotContain("Loading…", waiting);
 
         data.Pending.SetResult(new(["after"]));
         session.UpdateReads();
-        var preview = window.Render(80, 10, now: 21);
+        var ready = window.Render(80, 10, now: 21);
 
-        Assert.Contains(TerminalTheme.Title + " B.txt ", preview);
-        Assert.Contains("after", preview);
+        Assert.Contains("Preview · B.txt", ready);
+        Assert.Contains("after", ready);
         Assert.Equal(Timeout.Infinite, window.NextRefresh(21));
         Assert.Empty(window.Render(80, 10, now: 60, changed: false));
+    }
+
+    [Fact]
+    public void Handle_CtrlArrowsJumpOutsideViewport_ScrollsTreeJustEnoughToRevealTarget()
+    {
+        var data = new Builder()
+            .WithDirectory("d1")
+            .WithDirectory("d2")
+            .WithDirectory("d3")
+            .WithChildren("d1", ["f1.cs", "f2.cs", "f3.cs", "f4.cs"])
+            .WithChildren("d3", ["g1.cs"]);
+
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        // Height 6 => Rows = 3
+        window.Render(80, 6);
+
+        // Expand d1 (row 0)
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        session.UpdateReads();
+        window.Render(80, 6);
+
+        // Move down to d3 (row 6) and expand it
+        while (session.Selected?.Name != "d3")
+            window.Handle(Key(ConsoleKey.DownArrow));
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        session.UpdateReads();
+        window.Render(80, 6);
+
+        // Ctrl+Up jumps to d1 (row 0, outside viewport) -> scrolls d1 into row 0
+        Assert.True(window.Handle(Key(ConsoleKey.UpArrow, ConsoleModifiers.Control)));
+        var jumpUp = window.Render(80, 6);
+        Assert.Equal("d1", session.Selected?.Name);
+        Assert.Contains(TerminalTheme.Cursor + " ▾ d1", jumpUp);
+
+        // Ctrl+Down jumps to d3 (row 6, outside viewport) -> scrolls d3 to bottom row
+        Assert.True(window.Handle(Key(ConsoleKey.DownArrow, ConsoleModifiers.Control)));
+        var jumpDown = window.Render(80, 6);
+        Assert.Equal("d3", session.Selected?.Name);
+        Assert.Contains(TerminalTheme.Cursor + " ▾ d3", jumpDown);
+    }
+
+    [Fact]
+    public void Render_TreeStatesShowLoadingEmptyAndErrorAtCorrespondingNodes()
+    {
+        var data = new Builder()
+            .WithDirectory("emptyDir")
+            .WithDirectory("errDir")
+            .WithChildren("emptyDir", [])
+            .WithDirectoryError("errDir", ReadError.AccessDenied);
+
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        window.Render(140, 10);
+
+        // Expand emptyDir
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        session.UpdateReads();
+        var emptyFrame = window.Render(140, 10);
+        Assert.Contains("▾ emptyDir (empty)", emptyFrame);
+
+        // Move to errDir and expand -> fails with access denied
+        Assert.True(window.Handle(Key(ConsoleKey.DownArrow)));
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        session.UpdateReads();
+        var errorFrame = window.Render(140, 10);
+        Assert.Contains("▸ errDir (access denied)", errorFrame);
+    }
+
+    [Fact]
+    public void Handle_DocumentFocusSupportsScrollingPanningAndAlt1ReturnsToTree()
+    {
+        var data = new Builder().WithFile("A.txt", new string('a', 100), "two", "three", "four");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        window.Render(50, 6);
+
+        // Enter focuses Document
+        Assert.True(window.Handle(Key(ConsoleKey.Enter)));
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        window.Render(50, 6);
+
+        // Right pans horizontally, Left pans back
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        Assert.Equal(8, session.FirstColumn);
+        Assert.True(window.Handle(Key(ConsoleKey.LeftArrow)));
+        Assert.Equal(0, session.FirstColumn);
+
+        // Down scrolls by 1 line in document
+        Assert.True(window.Handle(Key(ConsoleKey.DownArrow)));
+        Assert.Equal(1, session.FirstLine);
+
+        // Alt+1 returns focus to Tree keeping document scroll
+        Assert.True(window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt)));
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Equal(1, session.FirstLine);
     }
 
     [Fact]
@@ -108,19 +263,55 @@ public sealed class MainWindowTests
         var window = new MainWindow(session);
         window.Render(80, 6);
         for (var i = 0; i < 3; i++)
-            window.Handle(ConsoleKey.DownArrow);
+            window.Handle(Key(ConsoleKey.DownArrow));
         session.UpdateReads();
         window.Render(80, 6);
 
-        window.Handle(ConsoleKey.UpArrow);
+        window.Handle(Key(ConsoleKey.UpArrow));
         session.UpdateReads();
         var changes = window.Render(80, 6);
 
         Assert.Contains(TerminalTheme.Cursor + "   C", changes);
         Assert.DoesNotContain("\e[2;2H", changes);
-        Assert.False(window.Handle(ConsoleKey.F12));
+        Assert.False(window.Handle(Key(ConsoleKey.F12)));
         Assert.Contains("\e[2J", window.Render(90, 8, changed: false));
     }
+
+    [Fact]
+    public void Render_PreviewPagingAccountsForBannerHeightAndWideCharactersFitWithoutOverflow()
+    {
+        var data = new Builder()
+            .WithFile("A.txt", "a1")
+            .WithFile("界_тест_👩‍💻.txt", "l1", "l2", "l3", "l4", "l5");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        // Height 6 => Rows = 3, with preview banner ContentRows = 2
+        window.Render(60, 6);
+
+        window.Handle(Key(ConsoleKey.DownArrow));
+        window.Handle(Key(ConsoleKey.Spacebar));
+        session.UpdateReads();
+        var previewFrame = window.Render(60, 6);
+        Assert.Contains("Preview · 界_тест_👩‍💻.txt", previewFrame);
+        Assert.Contains("l1", previewFrame);
+        Assert.Contains("l2", previewFrame);
+        Assert.DoesNotContain("l3", previewFrame);
+
+        Assert.True(window.Handle(Key(ConsoleKey.PageDown)));
+        Assert.Equal(2, session.FirstLine);
+        var paged = window.Render(60, 6);
+        Assert.Contains("l3", paged);
+        Assert.Contains("l4", paged);
+
+        // Enter opens wide-character tab cleanly
+        Assert.True(window.Handle(Key(ConsoleKey.Enter)));
+        var tabFrame = window.Render(60, 6);
+        Assert.Contains("界_тест_👩‍💻.txt", tabFrame);
+        Assert.Contains("┐", tabFrame);
+    }
+
+    private static ConsoleKeyInfo Key(ConsoleKey key, ConsoleModifiers modifiers = 0) =>
+        new('\0', key, modifiers.HasFlag(ConsoleModifiers.Shift), modifiers.HasFlag(ConsoleModifiers.Alt), modifiers.HasFlag(ConsoleModifiers.Control));
 
     private static ReadingSession Prepare(Builder data)
     {
@@ -131,24 +322,56 @@ public sealed class MainWindowTests
 
     private sealed class Builder : IProjectReader
     {
+        private readonly List<ProjectEntry> _rootEntries = [];
         private readonly Dictionary<string, Task<FilePreview>> _files = [];
+        private readonly Dictionary<string, Task<DirectoryListing>> _directories = [];
 
         public TaskCompletionSource<FilePreview> Pending { get; } = new();
 
+        public Builder WithDirectory(string name)
+        {
+            _rootEntries.Add(new ProjectEntry(name, name, true));
+            return this;
+        }
+
+        public Builder WithChildren(string dir, params string[] fileNames)
+        {
+            var entries = fileNames.Select(name => new ProjectEntry(name, $"{dir}/{name}", false)).ToArray();
+            _directories[dir] = Task.FromResult(new DirectoryListing(dir, entries));
+            foreach (var entry in entries)
+                _files[entry.Path] = Task.FromResult(new FilePreview([entry.Name]));
+            return this;
+        }
+
+        public Builder WithDirectoryError(string dir, ReadError error)
+        {
+            _directories[dir] = Task.FromResult(new DirectoryListing(dir, [], Error: error));
+            return this;
+        }
+
         public Builder WithFile(string name, params string[] lines)
         {
+            _rootEntries.Add(new ProjectEntry(name, name, false));
             _files.Add(name, Task.FromResult(new FilePreview(lines)));
             return this;
         }
 
         public Builder WithPendingFile(string name)
         {
+            _rootEntries.Add(new ProjectEntry(name, name, false));
             _files.Add(name, Pending.Task);
             return this;
         }
 
-        public Task<DirectoryListing> ReadDirectoryAsync(string startPath, CancellationToken token) =>
-            Task.FromResult(new DirectoryListing(startPath, _files.Keys.Select(name => new ProjectEntry(name, name, false)).ToArray()));
+        public Task<DirectoryListing> ReadDirectoryAsync(string startPath, CancellationToken token)
+        {
+            if (startPath == ".")
+                return Task.FromResult(new DirectoryListing(startPath, _rootEntries));
+
+            return _directories.TryGetValue(startPath, out var task)
+                ? task
+                : Task.FromResult(new DirectoryListing(startPath, []));
+        }
 
         public Task<FilePreview> ReadFileAsync(string path, CancellationToken token) => _files[path];
     }
