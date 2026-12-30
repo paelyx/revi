@@ -1,3 +1,5 @@
+using System.Collections;
+using System.Text;
 using Paelyx.Revi.Application;
 using Paelyx.Revi.Terminal;
 using Xunit;
@@ -405,6 +407,115 @@ public sealed class MainWindowTests
         Assert.Contains("\e[2;14H\e[23X", emptyFrame);
     }
 
+    [Fact]
+    public void Handle_QueuedRightArrowsWithoutRender_MatchIndividualRendersAndDoNotOvershoot()
+    {
+        var line = new string('x', 14);
+        using var batchedSession = Prepare(new Builder().WithFile("A.txt", line));
+        using var steppedSession = Prepare(new Builder().WithFile("A.txt", line));
+        var batchedWindow = new MainWindow(batchedSession);
+        var steppedWindow = new MainWindow(steppedSession);
+
+        batchedWindow.Render(32, 4);
+        steppedWindow.Render(32, 4);
+        Assert.True(batchedWindow.Handle(Key(ConsoleKey.Enter)));
+        Assert.True(steppedWindow.Handle(Key(ConsoleKey.Enter)));
+        batchedWindow.Render(32, 4);
+        steppedWindow.Render(32, 4);
+
+        var batchedMoves = 0;
+        var steppedMoves = 0;
+        for (var i = 0; i < 8; i++)
+        {
+            if (batchedWindow.Handle(Key(ConsoleKey.RightArrow)))
+                batchedMoves++;
+
+            if (steppedWindow.Handle(Key(ConsoleKey.RightArrow)))
+                steppedMoves++;
+            steppedWindow.Render(32, 4);
+        }
+
+        Assert.Equal(1, batchedMoves);
+        Assert.Equal(steppedMoves, batchedMoves);
+        Assert.Equal(8, batchedSession.FirstColumn);
+        Assert.Equal(steppedSession.FirstColumn, batchedSession.FirstColumn);
+        Assert.True(batchedWindow.Handle(Key(ConsoleKey.LeftArrow)));
+        Assert.Equal(0, batchedSession.FirstColumn);
+    }
+
+    [Fact]
+    public void Handle_RightArrowAfterVerticalScrollWithoutRender_UsesTargetLines()
+    {
+        var data = new Builder().WithFile("A.txt", new string('x', 100), "short");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+
+        window.Render(40, 4); // height 4 => 1 content row
+        Assert.True(window.Handle(Key(ConsoleKey.Enter)));
+        window.Render(40, 4);
+
+        Assert.True(window.Handle(Key(ConsoleKey.DownArrow)));
+        Assert.False(window.Handle(Key(ConsoleKey.RightArrow)));
+        Assert.Equal(0, session.FirstColumn);
+    }
+
+    [Theory]
+    [InlineData(1_000_000, "ABCDEFGHIX", 8)]
+    [InlineData(100_000, "abcdefg界hiJK", 9)]
+    public void Handle_NarrowWindowHorizontalPan_ShowsEveryCharacterAtLeastOnce(int lineCount, string firstLine, int visibleWidth)
+    {
+        var data = new Builder().WithLines("A.txt", new SparseLines(lineCount, firstLine));
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+
+        window.Render(32, 4);
+        Assert.True(window.Handle(Key(ConsoleKey.Enter)));
+        window.Render(32, 4);
+
+        var seen = new HashSet<Rune>();
+        var positions = new List<int>();
+        while (true)
+        {
+            positions.Add(session.FirstColumn);
+            var slice = TerminalText.Slice(firstLine, visibleWidth, session.FirstColumn, out _);
+            foreach (var rune in slice.EnumerateRunes())
+            {
+                if (rune.Value != '…')
+                    seen.Add(rune);
+            }
+
+            if (!window.Handle(Key(ConsoleKey.RightArrow)))
+                break;
+
+            Assert.True(positions.Count <= firstLine.Length + 2);
+        }
+
+        foreach (var rune in firstLine.EnumerateRunes())
+            Assert.Contains(rune, seen);
+
+        while (session.FirstColumn > 0)
+            Assert.True(window.Handle(Key(ConsoleKey.LeftArrow)));
+
+        Assert.Equal(0, session.FirstColumn);
+    }
+
+    [Fact]
+    public void Render_MissingRequestedFile_ClearsErrorMessageOnFirstTreeMove()
+    {
+        var data = new Builder().WithFile("A.cs", "content").WithRequestedFile("B.cs");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+
+        var initial = window.Render(80, 10);
+        Assert.Contains("Path not found.", initial);
+
+        Assert.True(window.Handle(Key(ConsoleKey.DownArrow)));
+        var afterMove = window.Render(80, 10);
+        Assert.DoesNotContain("Path not found.", afterMove);
+        Assert.Contains(TerminalTheme.Cursor + "   A.cs", afterMove);
+        Assert.Null(session.DirectoryError);
+    }
+
     private static ConsoleKeyInfo Key(ConsoleKey key, ConsoleModifiers modifiers = 0) =>
         new('\0', key, modifiers.HasFlag(ConsoleModifiers.Shift), modifiers.HasFlag(ConsoleModifiers.Alt), modifiers.HasFlag(ConsoleModifiers.Control));
 
@@ -420,8 +531,15 @@ public sealed class MainWindowTests
         private readonly List<ProjectEntry> _rootEntries = [];
         private readonly Dictionary<string, Task<FilePreview>> _files = [];
         private readonly Dictionary<string, Task<DirectoryListing>> _directories = [];
+        private string? _requestedFile;
 
         public TaskCompletionSource<FilePreview> Pending { get; } = new();
+
+        public Builder WithRequestedFile(string name)
+        {
+            _requestedFile = name;
+            return this;
+        }
 
         public Builder WithDirectory(string name)
         {
@@ -451,6 +569,13 @@ public sealed class MainWindowTests
             return this;
         }
 
+        public Builder WithLines(string name, IReadOnlyList<string> lines)
+        {
+            _rootEntries.Add(new ProjectEntry(name, name, false));
+            _files.Add(name, Task.FromResult(new FilePreview(lines)));
+            return this;
+        }
+
         public Builder WithPendingFile(string name)
         {
             _rootEntries.Add(new ProjectEntry(name, name, false));
@@ -461,7 +586,7 @@ public sealed class MainWindowTests
         public Task<DirectoryListing> ReadDirectoryAsync(string startPath, CancellationToken token)
         {
             if (startPath == ".")
-                return Task.FromResult(new DirectoryListing(startPath, _rootEntries));
+                return Task.FromResult(new DirectoryListing(startPath, _rootEntries, _requestedFile));
 
             return _directories.TryGetValue(startPath, out var task)
                 ? task
@@ -469,5 +594,19 @@ public sealed class MainWindowTests
         }
 
         public Task<FilePreview> ReadFileAsync(string path, CancellationToken token) => _files[path];
+    }
+
+    private sealed class SparseLines(int count, string firstLine) : IReadOnlyList<string>
+    {
+        public int Count => count;
+        public string this[int index] => index == 0 ? firstLine : "";
+
+        public IEnumerator<string> GetEnumerator()
+        {
+            for (var i = 0; i < count; i++)
+                yield return this[i];
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
 }

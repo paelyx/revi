@@ -83,6 +83,30 @@ public sealed class ReadingSessionTests
         Assert.Empty(session.Tabs);
     }
 
+    [Theory]
+    [InlineData(1, "A.cs")]
+    [InlineData(-1, "README.md")]
+    public void Start_MissingRequestedFile_RecoversNavigationAndClearsErrorOnFirstMove(int direction, string expected)
+    {
+        var data = new Builder().WithFiles("A.cs", "README.md").WithRequestedFile("B.cs");
+        using var session = Prepare(data);
+
+        Assert.Equal(ReadError.NotFound, session.DirectoryError);
+        Assert.Equal(-1, session.SelectedIndex);
+        var contentVersionBefore = session.ContentVersion;
+
+        Assert.True(session.MoveSelection(direction));
+        Assert.Null(session.DirectoryError);
+        Assert.Equal(expected, session.Selected?.Name);
+        Assert.True(session.ContentVersion > contentVersionBefore);
+
+        Assert.True(session.OpenSelected());
+        data.CompleteFileRead(0, ["recovered"]);
+        session.UpdateReads();
+        Assert.Equal(["recovered"], session.DisplayedContent?.Lines);
+        Assert.Null(session.DirectoryError);
+    }
+
     [Fact]
     public void TreeNavigation_ExampleTree_JumpsSymmetricallyAcrossExpandedBranchesWithoutReadingFiles()
     {

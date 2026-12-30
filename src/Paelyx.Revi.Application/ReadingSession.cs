@@ -214,8 +214,20 @@ public sealed class ReadingSession : IDisposable
 
     public bool MoveSelectionBy(int delta)
     {
-        if (SelectedIndex < 0 || delta == 0 || _treeRows.Count == 0)
+        if (delta == 0 || _treeRows.Count == 0)
             return false;
+
+        if (SelectedIndex < 0)
+        {
+            if (DirectoryError != ReadError.NotFound)
+                return false;
+
+            DirectoryError = null;
+            SelectedIndex = delta > 0 ? 0 : _treeRows.Count - 1;
+            TreeVersion++;
+            ContentVersion++;
+            return true;
+        }
 
         var index = Math.Clamp(SelectedIndex + delta, 0, _treeRows.Count - 1);
         if (index == SelectedIndex)

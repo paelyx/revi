@@ -11,7 +11,6 @@ internal sealed class MainWindow(ReadingSession session)
     private int _width;
     private int _height;
     private int _treeFirst;
-    private bool _canScrollRight;
     private long? _loadingAt;
     private bool _hasContent;
     private long _renderedTreeVersion = -1;
@@ -66,7 +65,6 @@ internal sealed class MainWindow(ReadingSession session)
 
         if (width < 32 || height < 4)
         {
-            _canScrollRight = false;
             _renderedTreeVersion = -1;
             _renderedContentVersion = -1;
             _frame.Write(0, 0, width, TerminalTheme.Text + TerminalText.Clip("Ctrl+Q Quit", width));
@@ -152,10 +150,50 @@ internal sealed class MainWindow(ReadingSession session)
             ConsoleKey.DownArrow => session.Scroll(1, ContentRows),
             ConsoleKey.PageUp => session.Scroll(-ContentRows, ContentRows),
             ConsoleKey.PageDown => session.Scroll(ContentRows, ContentRows),
-            ConsoleKey.LeftArrow when session.FirstColumn > 0 => session.ScrollHorizontally(-8),
-            ConsoleKey.RightArrow when _canScrollRight && session.DisplayedContent is not null => session.ScrollHorizontally(8),
+            ConsoleKey.LeftArrow when session.FirstColumn > 0 => session.ScrollHorizontally(-HorizontalStep()),
+            ConsoleKey.RightArrow when CanScrollRight() => session.ScrollHorizontally(HorizontalStep()),
             _ => false
         };
+    }
+
+    private int HorizontalStep()
+    {
+        if (_width < 32 || _height < 4 || session.DisplayedContent is not { Error: null, Lines.Count: > 0 } content)
+            return 8;
+
+        return Math.Clamp(VisibleTextWidth(content.Lines.Count) - 2, 1, 8);
+    }
+
+    private int VisibleTextWidth(int lineCount)
+    {
+        var left = Math.Max(10, _width / 5);
+        var textWidth = _width - left - 5;
+        var digits = Math.Max(2, lineCount.ToString(CultureInfo.InvariantCulture).Length);
+        return textWidth - digits - 2;
+    }
+
+    private bool CanScrollRight()
+    {
+        if (_width < 32 || _height < 4 || session.DirectoryError is not null || session.IsLoadingDirectory)
+            return false;
+
+        if (session.DisplayedContent is not { Error: null, Lines.Count: > 0 } content)
+            return false;
+
+        var lines = content.Lines;
+        var visibleWidth = VisibleTextWidth(lines.Count);
+        if (visibleWidth <= 0)
+            return false;
+
+        var last = Math.Min(lines.Count, session.FirstLine + ContentRows);
+        for (var index = session.FirstLine; index < last; index++)
+        {
+            _ = TerminalText.Slice(lines[index], visibleWidth, session.FirstColumn, out var clipped);
+            if (clipped)
+                return true;
+        }
+
+        return false;
     }
 
     private void DrawBorder(int left, int right)
@@ -407,7 +445,6 @@ internal sealed class MainWindow(ReadingSession session)
 
     private void DrawContent(int x, int width)
     {
-        _canScrollRight = false;
         var textWidth = width - 2;
         var preview = session.Preview;
         var tab = session.ActiveTab;
@@ -458,8 +495,7 @@ internal sealed class MainWindow(ReadingSession session)
                 if (index < lines.Count)
                 {
                     var number = (index + 1).ToString(CultureInfo.InvariantCulture).PadLeft(digits);
-                    var text = TerminalText.Slice(lines[index], textWidth - digits - 2, session.FirstColumn, out var clipped);
-                    _canScrollRight |= clipped;
+                    var text = TerminalText.Slice(lines[index], textWidth - digits - 2, session.FirstColumn, out _);
                     lineText = $"{TerminalTheme.Muted}{number}  {TerminalTheme.Text}{text}";
                 }
             }
