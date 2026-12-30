@@ -166,8 +166,8 @@ internal sealed class MainWindow(ReadingSession session)
             ConsoleKey.DownArrow => session.Scroll(1, ContentRows),
             ConsoleKey.PageUp => session.Scroll(-ContentRows, ContentRows),
             ConsoleKey.PageDown => session.Scroll(ContentRows, ContentRows),
-            ConsoleKey.LeftArrow when session.FirstColumn > 0 => session.ScrollHorizontally(-HorizontalStep()),
-            ConsoleKey.RightArrow when CanScrollRight() => session.ScrollHorizontally(HorizontalStep()),
+            ConsoleKey.LeftArrow => session.ScrollHorizontally(session.FirstColumn > 0 ? -HorizontalStep() : 0),
+            ConsoleKey.RightArrow => session.ScrollHorizontally(CanScrollRight() ? HorizontalStep() : 0),
             _ => false
         };
     }
@@ -254,6 +254,10 @@ internal sealed class MainWindow(ReadingSession session)
         if (session.SelectedIndex < 0)
         {
             _treeFirst = 0;
+        }
+        else if (session.IsRevealing)
+        {
+            _treeFirst = Math.Clamp(_treeFirst, 0, Math.Max(0, rows.Count - Rows));
         }
         else
         {

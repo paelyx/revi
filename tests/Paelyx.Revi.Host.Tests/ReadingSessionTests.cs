@@ -1412,6 +1412,239 @@ public sealed class ReadingSessionTests
         Assert.Null(session.RevealError);
     }
 
+    [Theory]
+    [InlineData("enter")]
+    [InlineData("left")]
+    [InlineData("right")]
+    public void RevealActiveFile_ManualCommandOnLoadingDirectoryDoesNotRestartRead(string command)
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithChildren("src", c => c.WithDirectory("Core"))
+            .WithChildren("src/Core", c => c.WithFiles("A"));
+        using var session = Prepare(data);
+        ExpandAndEnter(session); // enters Core
+        ExpandAndEnter(session); // enters A
+        session.OpenSelected();
+        data.CompleteFileRead(0, "active");
+        session.UpdateReads();
+        session.FocusTree();
+        session.CollapseOrMoveToParent(); // Core
+        session.CollapseOrMoveToParent(); // collapses Core, cursor stays on Core
+        Assert.Equal("Core", session.Selected?.Name);
+
+        data.WithPendingDirectory("src/Core");
+        Assert.True(session.RevealActiveFile());
+        var readCount = data.DirectoryReads.Count;
+        var revealRead = data.DirectoryReads[^1];
+        Assert.Equal(TreeNodeState.Loading, session.SelectedNode!.State);
+
+        var handled = command switch
+        {
+            "enter" => session.OpenSelected(),
+            "left" => session.CollapseOrMoveToParent(),
+            _ => session.ExpandOrEnterSelected()
+        };
+
+        var shouldCollapse = command != "right";
+        Assert.Equal(shouldCollapse, handled);
+        Assert.Equal(readCount, data.DirectoryReads.Count);
+        Assert.Equal("Core", session.Selected?.Name);
+        Assert.Equal(shouldCollapse, revealRead.Token.IsCancellationRequested);
+        Assert.Equal(shouldCollapse ? TreeNodeState.Collapsed : TreeNodeState.Loading, session.SelectedNode.State);
+
+        data.CompletePendingDirectory("src/Core", c => c.WithFiles("A"));
+        session.UpdateReads();
+
+        Assert.Equal("Core", session.Selected?.Name);
+        Assert.Equal(shouldCollapse ? TreeNodeState.Collapsed : TreeNodeState.Expanded, session.SelectedNode.State);
+        Assert.Empty(data.Checks);
+        Assert.Null(session.RevealError);
+        Assert.Null(session.PendingRead);
+    }
+
+    [Fact]
+    public void RevealActiveFile_RestoredFileInExpandedDirectoryRefreshesOnceAndPreservesExistingNodes()
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithChildren("src", c => c.WithDirectory("Core").WithFiles("A", "B"))
+            .WithChildren("src/Core", c => c.WithFiles("c.cs"));
+        using var session = Prepare(data);
+        ExpandAndEnter(session); // Core
+        session.ExpandOrEnterSelected();
+        session.UpdateReads(); // expands Core
+        MoveTo(session, "A", 1);
+        session.OpenSelected();
+        data.CompleteFileRead(0, "active");
+        session.UpdateReads();
+
+        // Simulate stale expanded listing where A disappeared, leaving B selected and Core expanded.
+        session.FocusTree();
+        MoveTo(session, "src", -1);
+        session.CollapseOrMoveToParent();
+        data.WithChildren("src", c => c.WithDirectory("Core").WithFiles("B"));
+        session.ExpandOrEnterSelected();
+        session.UpdateReads();
+        MoveTo(session, "Core", 1);
+        session.ExpandOrEnterSelected();
+        session.UpdateReads();
+        var coreNode = session.SelectedNode!;
+        MoveTo(session, "B", 1);
+        var bNode = session.SelectedNode!;
+        var dirReadsBefore = data.DirectoryReads.Count;
+
+        // While file is still missing, no directory refresh happens.
+        session.RevealActiveFile();
+        data.Checks[0].Source.SetResult(ReadError.NotFound);
+        session.UpdateReads();
+        Assert.Equal(ReadError.NotFound, session.RevealError);
+        Assert.Equal(dirReadsBefore, data.DirectoryReads.Count);
+
+        // Once restored, Alt+F1 checks once, refreshes only src once, preserves nodes and selects A.
+        data.WithPendingDirectory("src");
+        Assert.True(session.RevealActiveFile());
+        Assert.Null(session.RevealError);
+        data.Checks[1].Source.SetResult(null);
+        session.UpdateReads();
+        var pendingRefresh = session.PendingRead!;
+        Assert.NotNull(pendingRefresh);
+        Assert.Equal(dirReadsBefore + 1, data.DirectoryReads.Count);
+        Assert.Equal(data.PathOf("src"), data.DirectoryReads[^1].Path);
+
+        data.CompletePendingDirectory("src", c => c.WithDirectory("Core").WithFiles("A", "B"));
+        Assert.True(pendingRefresh.IsCompleted);
+        session.UpdateReads();
+
+        Assert.Equal(data.PathOf("src/A"), session.Selected?.Path);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Null(session.RevealError);
+        Assert.Null(session.PendingRead);
+        Assert.Equal(2, data.Checks.Count);
+        Assert.Equal(dirReadsBefore + 1, data.DirectoryReads.Count);
+        Assert.Same(coreNode, session.TreeRows.Single(row => row.Entry.Name == "Core"));
+        Assert.True(coreNode.IsExpanded);
+        Assert.Same(bNode, session.TreeRows.Single(row => row.Entry.Name == "B"));
+    }
+
+    [Fact]
+    public void RevealActiveFile_RestoredMissingSubdirectoryRefreshesParentThenExpandsSubdirectory()
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithChildren("src", c => c.WithDirectory("Core").WithFiles("B"))
+            .WithChildren("src/Core", c => c.WithFiles("A"));
+        using var session = Prepare(data);
+        ExpandAndEnter(session); // Core
+        ExpandAndEnter(session); // A
+        session.OpenSelected();
+        data.CompleteFileRead(0, "active");
+        session.UpdateReads();
+
+        session.FocusTree();
+        MoveTo(session, "src", -1);
+        session.CollapseOrMoveToParent();
+        data.WithChildren("src", c => c.WithFiles("B"));
+        session.ExpandOrEnterSelected();
+        session.UpdateReads();
+        MoveTo(session, "B", 1);
+        var bNode = session.SelectedNode!;
+        var dirReadsBefore = data.DirectoryReads.Count;
+
+        data.WithChildren("src", c => c.WithDirectory("Core").WithFiles("B"));
+        session.RevealActiveFile();
+        data.Checks[0].Source.SetResult(null);
+        session.UpdateReads(); // completes check, refreshes src, starts Core expansion
+        session.UpdateReads(); // completes Core expansion and selects A
+
+        Assert.Equal(data.PathOf("src/Core/A"), session.Selected?.Path);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Single(data.Checks);
+        Assert.Equal(
+            [data.PathOf("src"), data.PathOf("src/Core")],
+            data.DirectoryReads.Skip(dirReadsBefore).Select(read => read.Path));
+        Assert.Same(bNode, session.TreeRows.Single(row => row.Entry.Name == "B"));
+    }
+
+    [Theory]
+    [InlineData(null, ReadError.NotFound)]
+    [InlineData(ReadError.AccessDenied, ReadError.AccessDenied)]
+    public void RevealActiveFile_FailedOrIncompleteRecoveryRefreshPreservesExpandedTreeAndSelection(
+        ReadError? refreshError,
+        ReadError expectedError)
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithChildren("src", c => c.WithFiles("A", "B"));
+        using var session = Prepare(data);
+        ExpandAndEnter(session); // A
+        session.OpenSelected();
+        data.CompleteFileRead(0, "active");
+        session.UpdateReads();
+
+        session.FocusTree();
+        MoveTo(session, "src", -1);
+        session.CollapseOrMoveToParent();
+        data.WithChildren("src", c => c.WithFiles("B"));
+        session.ExpandOrEnterSelected();
+        session.UpdateReads();
+        MoveTo(session, "B", 1);
+        var bNode = session.SelectedNode!;
+        var dirReadsBefore = data.DirectoryReads.Count;
+
+        if (refreshError is { } error)
+            data.WithDirectoryError("src", error);
+
+        session.RevealActiveFile();
+        data.Checks[0].Source.SetResult(null);
+        session.UpdateReads();
+
+        Assert.Equal(expectedError, session.RevealError);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Same(bNode, session.SelectedNode);
+        Assert.Equal(dirReadsBefore + 1, data.DirectoryReads.Count);
+        Assert.Equal(["src", "B"], session.TreeRows.Select(row => row.Entry.Name));
+        Assert.Null(session.PendingRead);
+    }
+
+    [Fact]
+    public void RevealActiveFile_CancelDuringRecoveryRefreshCancelsRequestAndIgnoresLateListing()
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithChildren("src", c => c.WithFiles("A", "B"));
+        using var session = Prepare(data);
+        ExpandAndEnter(session); // A
+        session.OpenSelected();
+        data.CompleteFileRead(0, "active");
+        session.UpdateReads();
+
+        session.FocusTree();
+        MoveTo(session, "src", -1);
+        session.CollapseOrMoveToParent();
+        data.WithChildren("src", c => c.WithFiles("B"));
+        session.ExpandOrEnterSelected();
+        session.UpdateReads();
+        MoveTo(session, "B", 1);
+        session.EscapeTree();
+
+        data.WithPendingDirectory("src");
+        session.RevealActiveFile();
+        data.Checks[0].Source.SetResult(null);
+        session.UpdateReads();
+        var refreshRead = data.DirectoryReads[^1];
+
+        session.FocusTree();
+        Assert.True(refreshRead.Token.IsCancellationRequested);
+        data.CompletePendingDirectory("src", c => c.WithFiles("A", "B"));
+        session.UpdateReads();
+
+        Assert.Equal(["src", "B"], session.TreeRows.Select(row => row.Entry.Name));
+        Assert.Equal("B", session.Selected?.Name);
+        Assert.Null(session.RevealError);
+        Assert.Null(session.PendingRead);
+    }
+
     private static ReadingSession PrepareCollapsed(Builder data)
     {
         var session = Prepare(data);

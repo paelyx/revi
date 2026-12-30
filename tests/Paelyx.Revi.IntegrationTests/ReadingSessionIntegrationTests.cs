@@ -133,6 +133,48 @@ public sealed class ReadingSessionIntegrationTests
         Assert.Equal("root", await File.ReadAllTextAsync(fixture.PathOf("README.md")));
     }
 
+    [Fact]
+    public async Task RevealActiveFile_RestoredFileInExpandedDirectory_RevealsFileAndPreservesSibling()
+    {
+        using var fixture = new Fixture()
+            .WithFile("src/A.txt", "original")
+            .WithFile("src/B.txt", "unchanged");
+        using var session = new ReadingSession(fixture.Root, new ProjectReader());
+        await WaitForPendingReadsAsync(session);
+
+        Assert.True(session.ExpandOrEnterSelected()); // src
+        await WaitForPendingReadsAsync(session);
+        Assert.True(session.ExpandOrEnterSelected()); // src/A.txt
+        session.OpenSelected();
+        await WaitForPendingReadsAsync(session);
+        var path = session.ActiveTab!.Path;
+
+        // Remove A.txt and reload src so the expanded listing only contains B.txt.
+        File.Delete(path);
+        session.FocusTree();
+        Assert.True(session.CollapseOrMoveToParent()); // src
+        Assert.True(session.CollapseOrMoveToParent()); // collapse src
+        Assert.True(session.ExpandOrEnterSelected());
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(["src", "B.txt"], session.TreeRows.Select(row => row.Entry.Name));
+        Assert.True(session.ExpandOrEnterSelected()); // B.txt
+        var bNode = session.SelectedNode!;
+
+        session.RevealActiveFile();
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(ReadError.NotFound, session.RevealError);
+
+        await File.WriteAllTextAsync(path, "restored", new UTF8Encoding(false));
+        session.RevealActiveFile();
+        await WaitForPendingReadsAsync(session);
+
+        Assert.Equal(path, session.Selected?.Path);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Null(session.RevealError);
+        Assert.Same(bNode, session.TreeRows.Single(row => row.Entry.Name == "B.txt"));
+        Assert.Equal("unchanged", await File.ReadAllTextAsync(fixture.PathOf("src/B.txt")));
+    }
+
     private static async Task WaitForPendingReadsAsync(ReadingSession session)
     {
         for (var i = 0; i < 10; i++)

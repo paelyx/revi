@@ -744,6 +744,157 @@ public sealed class MainWindowTests
         Assert.Null(session.RevealError);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Handle_RevealWithIntermediateFrameBeforeFileCheck_KeepsParentVisible(bool renderDuringCheck)
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithDirectory("tests")
+            .WithChildren("src", "A", "B", "C", "D", "E");
+        var pendingCheck = new TaskCompletionSource<ReadError?>();
+        data.PendingCheck = pendingCheck;
+
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        window.Render(80, 6);
+
+        // Open src/A, then collapse src and select tests at row 1.
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        session.UpdateReads();
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow))); // A
+        Assert.True(window.Handle(Key(ConsoleKey.Enter)));
+        session.UpdateReads();
+        Assert.True(window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt)));
+        Assert.True(window.Handle(Key(ConsoleKey.LeftArrow))); // src
+        Assert.True(window.Handle(Key(ConsoleKey.LeftArrow))); // collapses src
+        Assert.True(window.Handle(Key(ConsoleKey.DownArrow))); // tests
+        Assert.True(window.Handle(Key(ConsoleKey.Escape))); // focus Document
+        window.Render(80, 6);
+
+        Assert.True(window.Handle(Key(ConsoleKey.F1, ConsoleModifiers.Alt)));
+        session.UpdateReads();
+        Assert.True(session.IsRevealing);
+        Assert.Equal("tests", session.Selected?.Name);
+
+        if (renderDuringCheck)
+        {
+            var waiting = window.Render(80, 6);
+            Assert.Contains("▾", waiting);
+            Assert.Contains("    A", waiting);
+            Assert.Contains("    B", waiting);
+            Assert.DoesNotContain("    D", waiting);
+            Assert.DoesNotContain("tests", waiting);
+        }
+
+        pendingCheck.SetResult(null);
+        session.UpdateReads();
+        var frame = window.Render(80, 6);
+
+        Assert.Equal("A", session.Selected?.Name);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Contains("\e[3;2H\e[16X" + TerminalTheme.Cursor.Start + "    A", frame);
+        Assert.DoesNotContain("\e[2;2H" + TerminalTheme.Cursor.Start, frame);
+        Assert.DoesNotContain("    D", frame);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Handle_RevealErrorOrCancelAfterIntermediateFrame_ShowsCurrentSelection(bool fail)
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithDirectory("tests")
+            .WithChildren("src", "A", "B", "C", "D", "E");
+        var pendingCheck = new TaskCompletionSource<ReadError?>();
+        data.PendingCheck = pendingCheck;
+
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        window.Render(80, 6);
+
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        session.UpdateReads();
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        Assert.True(window.Handle(Key(ConsoleKey.Enter)));
+        session.UpdateReads();
+        Assert.True(window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt)));
+        Assert.True(window.Handle(Key(ConsoleKey.LeftArrow)));
+        Assert.True(window.Handle(Key(ConsoleKey.LeftArrow)));
+        Assert.True(window.Handle(Key(ConsoleKey.DownArrow))); // tests
+        Assert.True(window.Handle(Key(ConsoleKey.Escape)));
+        window.Render(80, 6);
+
+        Assert.True(window.Handle(Key(ConsoleKey.F1, ConsoleModifiers.Alt)));
+        session.UpdateReads();
+        window.Render(80, 6); // intermediate frame while check is pending
+
+        bool changed;
+        if (fail)
+        {
+            pendingCheck.SetResult(ReadError.AccessDenied);
+            changed = session.UpdateReads();
+        }
+        else
+        {
+            // Canceling from document via boundary arrow does not move selection or document.
+            changed = window.Handle(Key(ConsoleKey.LeftArrow));
+        }
+
+        var frame = window.Render(80, 6, changed: changed);
+        Assert.False(session.IsRevealing);
+        Assert.Equal("tests", session.Selected?.Name);
+        Assert.Contains(TerminalTheme.InactiveCursor.Start + "▸ tests", frame);
+    }
+
+    [Theory]
+    [InlineData(ConsoleKey.LeftArrow, true)]
+    [InlineData(ConsoleKey.RightArrow, true)]
+    [InlineData(ConsoleKey.LeftArrow, false)]
+    [InlineData(ConsoleKey.RightArrow, false)]
+    public void Handle_DocumentHorizontalArrowsAtBoundaries_CancelPendingRevealAndClearError(
+        ConsoleKey key,
+        bool pending)
+    {
+        var data = new Builder().WithFile("A", "ok");
+        var pendingCheck = new TaskCompletionSource<ReadError?>();
+        data.PendingCheck = pendingCheck;
+
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Escape));
+        window.Render(40, 6);
+
+        Assert.True(window.Handle(Key(ConsoleKey.F1, ConsoleModifiers.Alt)));
+        if (!pending)
+        {
+            pendingCheck.SetResult(ReadError.NotFound);
+            session.UpdateReads();
+            var errorFrame = window.Render(40, 6);
+            Assert.Contains(TerminalTheme.Error + "File not found.", errorFrame);
+        }
+
+        Assert.False(window.Handle(Key(key)));
+        Assert.Equal(0, session.FirstColumn);
+        Assert.False(session.IsRevealing);
+        Assert.Null(session.RevealError);
+
+        if (pending)
+        {
+            pendingCheck.SetResult(null);
+            session.UpdateReads();
+            Assert.Equal(SessionFocus.Document, session.Focus);
+        }
+        else
+        {
+            var cleared = window.Render(40, 6, changed: false);
+            Assert.DoesNotContain("File not found.", cleared);
+            Assert.Contains(TerminalTheme.Text + "A", cleared);
+        }
+    }
+
     private static ConsoleKeyInfo Key(ConsoleKey key, ConsoleModifiers modifiers = 0) =>
         new('\0', key, modifiers.HasFlag(ConsoleModifiers.Shift), modifiers.HasFlag(ConsoleModifiers.Alt), modifiers.HasFlag(ConsoleModifiers.Control));
 
@@ -833,8 +984,10 @@ public sealed class MainWindowTests
         }
 
         public ReadError? CheckError { get; set; }
+        public TaskCompletionSource<ReadError?>? PendingCheck { get; set; }
 
-        public Task<ReadError?> CheckFileAsync(string path, CancellationToken token) => Task.FromResult(CheckError);
+        public Task<ReadError?> CheckFileAsync(string path, CancellationToken token) =>
+            PendingCheck?.Task ?? Task.FromResult(CheckError);
 
         public Task<FilePreview> ReadFileAsync(string path, CancellationToken token) => _files[path];
     }
