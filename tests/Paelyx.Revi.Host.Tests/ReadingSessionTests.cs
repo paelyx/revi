@@ -1566,6 +1566,193 @@ public sealed class ReadingSessionTests
         Assert.Same(bNode, session.TreeRows.Single(row => row.Entry.Name == "B"));
     }
 
+    [Fact]
+    public void RevealActiveFile_RepeatedCommandDuringRestoredSubdirectoryLoadRechecksFileAvailability()
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithChildren("src", c => c.WithDirectory("Core").WithFiles("B"))
+            .WithChildren("src/Core", c => c.WithFiles("A"));
+        using var session = Prepare(data);
+        ExpandAndEnter(session); // Core
+        ExpandAndEnter(session); // A
+        session.OpenSelected();
+        data.CompleteFileRead(0, "active");
+        session.UpdateReads();
+
+        session.FocusTree();
+        MoveTo(session, "src", -1);
+        session.CollapseOrMoveToParent();
+        data.WithChildren("src", c => c.WithFiles("B"));
+        session.ExpandOrEnterSelected();
+        session.UpdateReads();
+        MoveTo(session, "B", 1);
+        var bNode = session.SelectedNode!;
+        session.EscapeTree();
+        var dirReadsBefore = data.DirectoryReads.Count;
+
+        data.WithChildren("src", c => c.WithDirectory("Core").WithFiles("B"));
+        data.WithPendingDirectory("src/Core");
+        Assert.True(session.RevealActiveFile());
+        data.Checks[0].Source.SetResult(null);
+        session.UpdateReads(); // refreshes src, starts pending read for src/Core
+
+        var coreRead = data.DirectoryReads[^1];
+        Assert.Equal(data.PathOf("src/Core"), coreRead.Path);
+        Assert.Equal(dirReadsBefore + 2, data.DirectoryReads.Count);
+
+        // Repeat Alt+F1 while waiting for src/Core: reuses directory read, drops old verification.
+        Assert.True(session.RevealActiveFile());
+        Assert.Equal(dirReadsBefore + 2, data.DirectoryReads.Count);
+        Assert.False(coreRead.Token.IsCancellationRequested);
+
+        data.CompletePendingDirectory("src/Core", c => c.WithFiles("A"));
+        session.UpdateReads();
+
+        Assert.Equal(2, data.Checks.Count);
+        Assert.Same(bNode, session.SelectedNode);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+
+        data.Checks[1].Source.SetResult(ReadError.ReadFailed);
+        session.UpdateReads();
+
+        Assert.Equal(ReadError.ReadFailed, session.RevealError);
+        Assert.Same(bNode, session.SelectedNode);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.Equal(["src", "B"], session.TreeRows.Select(row => row.Entry.Name));
+        Assert.Null(session.PendingRead);
+    }
+
+    [Theory]
+    [InlineData(ReadError.ReadFailed)]
+    [InlineData(null)]
+    public void RevealActiveFile_RepeatedCommandDuringRecoveryRefreshReusesListingAndRechecksFile(ReadError? secondCheckError)
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithChildren("src", c => c.WithFiles("A", "B"));
+        using var session = Prepare(data);
+        ExpandAndEnter(session); // A
+        session.OpenSelected();
+        data.CompleteFileRead(0, "active");
+        session.UpdateReads();
+
+        session.FocusTree();
+        MoveTo(session, "src", -1);
+        session.CollapseOrMoveToParent();
+        data.WithChildren("src", c => c.WithFiles("B"));
+        session.ExpandOrEnterSelected();
+        session.UpdateReads();
+        MoveTo(session, "B", 1);
+        var bNode = session.SelectedNode!;
+        session.EscapeTree();
+        var dirReadsBefore = data.DirectoryReads.Count;
+
+        data.WithPendingDirectory("src");
+        Assert.True(session.RevealActiveFile());
+        data.Checks[0].Source.SetResult(null);
+        session.UpdateReads();
+
+        var refreshRead = data.DirectoryReads[^1];
+        Assert.Equal(dirReadsBefore + 1, data.DirectoryReads.Count);
+        Assert.Equal(data.PathOf("src"), refreshRead.Path);
+
+        // Repeated command while refresh is pending keeps the same read and forces a new file check.
+        Assert.True(session.RevealActiveFile());
+        Assert.Equal(dirReadsBefore + 1, data.DirectoryReads.Count);
+        Assert.False(refreshRead.Token.IsCancellationRequested);
+
+        data.CompletePendingDirectory("src", c => c.WithFiles("A", "B"));
+        session.UpdateReads();
+
+        Assert.Equal(2, data.Checks.Count);
+        Assert.Same(bNode, session.SelectedNode);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+
+        data.Checks[1].Source.SetResult(secondCheckError);
+        session.UpdateReads();
+
+        Assert.Equal(secondCheckError, session.RevealError);
+        Assert.Equal(dirReadsBefore + 1, data.DirectoryReads.Count);
+        if (secondCheckError is null)
+        {
+            Assert.Equal(data.PathOf("src/A"), session.Selected?.Path);
+            Assert.Equal(SessionFocus.Tree, session.Focus);
+            Assert.Same(bNode, session.TreeRows.Single(row => row.Entry.Name == "B"));
+        }
+        else
+        {
+            Assert.Same(bNode, session.SelectedNode);
+            Assert.Equal(SessionFocus.Document, session.Focus);
+            Assert.Equal(["src", "B"], session.TreeRows.Select(row => row.Entry.Name));
+        }
+        Assert.Null(session.PendingRead);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RevealActiveFile_IncompleteRecoveryRefreshPreservesSelectionFocusAndPreview(bool nested)
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithChildren("src", c =>
+            {
+                if (nested)
+                    c.WithDirectory("Core");
+                else
+                    c.WithFiles("A");
+                c.WithFiles("B", "C");
+            });
+        if (nested)
+            data.WithChildren("src/Core", c => c.WithFiles("A"));
+
+        using var session = Prepare(data);
+        ExpandAndEnter(session);
+        if (nested)
+            ExpandAndEnter(session);
+        session.OpenSelected();
+        data.CompleteFileRead(0, "active");
+        session.UpdateReads();
+
+        session.FocusTree();
+        MoveTo(session, "src", -1);
+        session.CollapseOrMoveToParent();
+        data.WithChildren("src", c => c.WithFiles("B", "C"));
+        session.ExpandOrEnterSelected();
+        session.UpdateReads();
+        MoveTo(session, "C", 1);
+        Assert.True(session.PreviewSelected());
+        data.CompleteFileRead(1, "preview");
+        session.UpdateReads();
+        var preview = session.Preview;
+        MoveTo(session, "B", -1);
+        var bNode = session.SelectedNode!;
+
+        if (nested)
+        {
+            data.WithChildren("src", c => c.WithDirectory("Core").WithFiles("C"));
+            data.WithChildren("src/Core", c => c.WithFiles("Other"));
+        }
+        else
+        {
+            data.WithChildren("src", c => c.WithFiles("C"));
+        }
+
+        Assert.True(session.RevealActiveFile());
+        data.Checks[0].Source.SetResult(null);
+        session.UpdateReads();
+        if (nested)
+            session.UpdateReads();
+
+        Assert.Equal(ReadError.NotFound, session.RevealError);
+        Assert.Same(bNode, session.SelectedNode);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Same(preview, session.Preview);
+        Assert.Equal(["src", "B", "C"], session.TreeRows.Select(row => row.Entry.Name));
+        Assert.Null(session.PendingRead);
+    }
+
     [Theory]
     [InlineData(null, ReadError.NotFound)]
     [InlineData(ReadError.AccessDenied, ReadError.AccessDenied)]
