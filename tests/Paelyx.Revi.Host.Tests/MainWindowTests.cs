@@ -88,12 +88,12 @@ public sealed class MainWindowTests
         window.Handle(Key(ConsoleKey.Enter));
         session.UpdateReads();
 
-        var frame = window.Render(44, 8);
+        var frame = window.Render(33, 8);
 
         var visible = Regex.Replace(frame, @"\e\[[\d;]+m", "");
         visible = Regex.Replace(visible, @" \e\[D\e\]1337;File=inline=1;width=1;height=1;[^\a]+\a|[\uE0B6\uE0B4]", "|");
         Assert.Contains("\e[3;2H|  界界… |", visible);
-        Assert.Contains("─|A.cs|─|界界界.txt|─", visible);
+        Assert.Contains("─|A.cs||界界界.txt|─┐", visible);
         Assert.Contains(TerminalTheme.InactiveTab.Start + "A.cs" + TerminalTheme.InactiveTab.End, frame);
     }
 

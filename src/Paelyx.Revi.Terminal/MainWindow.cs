@@ -359,14 +359,6 @@ internal sealed class MainWindow(ReadingSession session)
 
         for (var i = start; i <= end; i++)
         {
-            if (i > start)
-            {
-                if (used + 1 >= width)
-                    break;
-                builder.Append(TerminalTheme.Frame).Append('─');
-                used++;
-            }
-
             var reserveRight = end < tabs.Count - 1 ? 3 : 1;
             var available = width - used - reserveRight;
             if (available <= 2)
@@ -459,7 +451,7 @@ internal sealed class MainWindow(ReadingSession session)
         for (var i = 0; i < labels.Length; i++)
         {
             widths[i] = UnicodeCalculator.GetWidth(labels[i].Text) + (labels[i].IsModified ? 1 : 0) + 2;
-            total += widths[i] + (i > 0 ? 1 : 0);
+            total += widths[i];
         }
 
         if (total <= maxWidth)
@@ -473,7 +465,7 @@ internal sealed class MainWindow(ReadingSession session)
             var expanded = false;
             if (end + 1 < labels.Length)
             {
-                var nextUsed = used + 1 + widths[end + 1];
+                var nextUsed = used + widths[end + 1];
                 var overflow = (start > 0 ? 2 : 0) + (end + 1 < labels.Length - 1 ? 2 : 0);
                 if (nextUsed + overflow <= maxWidth)
                 {
@@ -485,7 +477,7 @@ internal sealed class MainWindow(ReadingSession session)
 
             if (start - 1 >= 0)
             {
-                var nextUsed = used + 1 + widths[start - 1];
+                var nextUsed = used + widths[start - 1];
                 var overflow = (start - 1 > 0 ? 2 : 0) + (end < labels.Length - 1 ? 2 : 0);
                 if (nextUsed + overflow <= maxWidth)
                 {
