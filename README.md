@@ -21,7 +21,8 @@ Pass a subdirectory or a file to open it directly.
 
 | Key | Action |
 | --- | --- |
-| Alt+1 | Focus the file tree without changing the active document or position |
+| Alt+1 | Focus the file tree at its previous selection |
+| Alt+F1 | Expand the path to the active tab, select its file and focus the tree. Dismiss the preview on success |
 | ↑ / ↓ | Move between visible files and directories in the tree, or scroll by line in the document |
 | Ctrl+↑ / Ctrl+↓ | Jump between expanded directories in the tree, stepping onto the adjacent collapsed folder at the edge |
 | → | Expand a directory, or move to its first child; pan right in the document |

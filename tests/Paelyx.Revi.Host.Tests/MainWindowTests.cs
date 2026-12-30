@@ -661,6 +661,89 @@ public sealed class MainWindowTests
         Assert.Null(session.DirectoryError);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Handle_OnlyAltF1RevealsFromEitherPaneAndRemovesPreview(bool fromDocument)
+    {
+        var data = new Builder().WithFile("A", "active").WithFile("B", "preview");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.DownArrow));
+        window.Handle(Key(ConsoleKey.Escape));
+        window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt));
+        Assert.Equal("B", session.Selected?.Name);
+        window.Handle(Key(fromDocument ? ConsoleKey.Escape : ConsoleKey.Spacebar));
+        session.UpdateReads();
+        var before = window.Render(160, 8);
+        Assert.Contains("Alt+F1 Reveal", before);
+        if (!fromDocument)
+            Assert.Contains("Preview · B", before);
+
+        Assert.False(window.Handle(Key(ConsoleKey.F1)));
+        Assert.False(window.Handle(Key(ConsoleKey.F1, ConsoleModifiers.Alt | ConsoleModifiers.Control)));
+        Assert.False(window.Handle(Key(ConsoleKey.F1, ConsoleModifiers.Alt | ConsoleModifiers.Shift)));
+        Assert.Null(session.PendingRead);
+        Assert.True(window.Handle(Key(ConsoleKey.F1, ConsoleModifiers.Alt)));
+        session.UpdateReads();
+        var frame = window.Render(160, 8);
+
+        Assert.Contains(TerminalTheme.Cursor.Start + "  A", frame);
+        if (fromDocument)
+            Assert.Contains(TerminalTheme.InactiveCursor.Start + "A" + TerminalTheme.InactiveCursor.End, frame);
+        else
+            Assert.Contains("active", frame);
+        Assert.DoesNotContain("Preview ·", frame);
+        Assert.Null(session.Preview);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+    }
+
+    [Theory]
+    [InlineData("A", 4, 2)]
+    [InlineData("E", -4, 4)]
+    [InlineData("B", 1, 3)]
+    public void Handle_RevealScrollsOnlyToNearestEdge(string active, int delta, int row)
+    {
+        var data = new Builder().WithFile("A").WithFile("B").WithFile("C").WithFile("D").WithFile("E")
+            .WithRequestedFile(active);
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        window.Render(80, 6);
+        session.MoveSelectionBy(delta);
+        session.EscapeTree();
+        window.Render(80, 6);
+
+        window.Handle(Key(ConsoleKey.F1, ConsoleModifiers.Alt));
+        session.UpdateReads();
+        var frame = window.Render(80, 6);
+
+        Assert.Contains($"\e[{row};2H\e[16X" + TerminalTheme.Cursor.Start + "  " + active, frame);
+    }
+
+    [Theory]
+    [InlineData(ReadError.AccessDenied, "Access denied.")]
+    [InlineData(ReadError.NotFound, "File not found.")]
+    [InlineData(ReadError.ReadFailed, "Reveal failed.")]
+    public void Render_RevealErrorReplacesOnlyThePathAndClearsAtNavigationBoundary(ReadError error, string message)
+    {
+        var data = new Builder().WithFile("A", "active");
+        data.CheckError = error;
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        session.EscapeTree();
+        window.Render(32, 6);
+        window.Handle(Key(ConsoleKey.F1, ConsoleModifiers.Alt));
+        session.UpdateReads();
+
+        var frame = window.Render(32, 6);
+        Assert.Contains(TerminalTheme.Error + message, frame);
+        Assert.DoesNotContain("active", frame);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        var changed = window.Handle(Key(ConsoleKey.UpArrow));
+        Assert.Contains("\e[6;2H\e[17X" + TerminalTheme.Text + "A", window.Render(32, 6, changed: changed));
+        Assert.Null(session.RevealError);
+    }
+
     private static ConsoleKeyInfo Key(ConsoleKey key, ConsoleModifiers modifiers = 0) =>
         new('\0', key, modifiers.HasFlag(ConsoleModifiers.Shift), modifiers.HasFlag(ConsoleModifiers.Alt), modifiers.HasFlag(ConsoleModifiers.Control));
 
@@ -748,6 +831,10 @@ public sealed class MainWindowTests
                 ? task
                 : Task.FromResult(new DirectoryListing(startPath, []));
         }
+
+        public ReadError? CheckError { get; set; }
+
+        public Task<ReadError?> CheckFileAsync(string path, CancellationToken token) => Task.FromResult(CheckError);
 
         public Task<FilePreview> ReadFileAsync(string path, CancellationToken token) => _files[path];
     }

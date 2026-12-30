@@ -27,6 +27,9 @@ internal sealed class MainWindow(ReadingSession session)
 
     public bool Handle(ConsoleKeyInfo key)
     {
+        if (key is { Key: ConsoleKey.F1, Modifiers: ConsoleModifiers.Alt })
+            return session.RevealActiveFile();
+
         if (key is { Key: ConsoleKey.D1, Modifiers: ConsoleModifiers.Alt })
             return session.FocusTree();
 
@@ -54,7 +57,8 @@ internal sealed class MainWindow(ReadingSession session)
     public string Render(int width, int height, long now = 0, bool changed = true)
     {
         var resized = (_width, _height) != (width, height);
-        if (!changed && !resized && NextRefresh(now) != 0)
+        // Navigation at a boundary can clear the reveal status without moving the cursor.
+        if (!changed && !resized && _renderedTreeVersion == session.TreeVersion && NextRefresh(now) != 0)
             return "";
 
         if (resized)
@@ -569,7 +573,17 @@ internal sealed class MainWindow(ReadingSession session)
             : session.Selected?.Path ?? session.Root;
 
         var pathWidth = Math.Max(0, innerWidth - hintsSlotWidth - 2);
-        _frame.Write(1, y, pathWidth, TerminalTheme.Text + TerminalText.Clip(path, pathWidth));
+        var status = session.RevealError switch
+        {
+            ReadError.NotFound => "File not found.",
+            ReadError.AccessDenied => "Access denied.",
+            ReadError.OutsideRoot => pathWidth >= 21 ? "Outside project root." : "Outside root.",
+            null => null,
+            _ => "Reveal failed."
+        };
+        var style = status is null ? TerminalTheme.Text : TerminalTheme.Error;
+        _frame.Write(1, y, pathWidth, style + TerminalText.Clip(status ?? path, pathWidth));
+
         var paddedHints = hints.Length < hintsSlotWidth
             ? new string(' ', hintsSlotWidth - hints.Length) + hints
             : hints;
@@ -578,19 +592,24 @@ internal sealed class MainWindow(ReadingSession session)
 
     private (string Hints, int SlotWidth) SelectStatusHints(int innerWidth)
     {
-        const string treeFull = "↑↓ Move   Ctrl+↑↓ Branch   ←→ Fold   Space Preview   Enter Open   Ctrl+Alt+←→ Tabs   Alt+X Close   Esc Back   Ctrl+Q Quit";
-        const string treeMedium = "↑↓ Move   ←→ Fold   Space Preview   Enter Open   Alt+X Close   Ctrl+Q Quit";
-        const string docFull = "Alt+1 Tree   Ctrl+Alt+←→ Tabs   Alt+X Close   ↑↓/PgUp/PgDn Scroll   ←→ Pan   Ctrl+Q Quit";
-        const string docMedium = "Alt+1 Tree   Ctrl+Alt+←→ Tabs   Alt+X Close   PgUp/PgDn Scroll   Ctrl+Q Quit";
+        const string treeFull = "↑↓ Move   Ctrl+↑↓ Branch   ←→ Fold   Space Preview   Enter Open   " +
+            "Ctrl+Alt+←→ Tabs   Alt+X Close   Alt+F1 Reveal   Esc Back   Ctrl+Q Quit";
+        const string treeMedium = "↑↓ Move   ←→ Fold   Space Preview   Enter Open   Alt+F1 Reveal   Ctrl+Q Quit";
+        const string docFull = "Alt+1 Tree   Alt+F1 Reveal   Ctrl+Alt+←→ Tabs   Alt+X Close   ↑↓/PgUp/PgDn Scroll   ←→ Pan   Ctrl+Q Quit";
+        const string docMedium = "Alt+1 Tree   Alt+F1 Reveal   Ctrl+Alt+←→ Tabs   PgUp/PgDn Scroll   Ctrl+Q Quit";
         const string narrow = "Ctrl+Q Quit";
 
         var fullSlot = Math.Max(treeFull.Length, docFull.Length);
-        if (innerWidth >= fullSlot + 16)
+        if (innerWidth >= fullSlot + 17)
             return (session.Focus == SessionFocus.Tree ? treeFull : docFull, fullSlot);
 
         var mediumSlot = Math.Max(treeMedium.Length, docMedium.Length);
-        if (innerWidth >= mediumSlot + 12)
+        if (innerWidth >= mediumSlot + 17)
             return (session.Focus == SessionFocus.Tree ? treeMedium : docMedium, mediumSlot);
+
+        const string compact = "Alt+F1 Reveal   Ctrl+Q Quit";
+        if (innerWidth >= compact.Length + 17)
+            return (compact, compact.Length);
 
         return (narrow, narrow.Length);
     }

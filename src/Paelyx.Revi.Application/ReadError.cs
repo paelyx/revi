@@ -5,6 +5,7 @@ public enum ReadError
     NotFound,
     AccessDenied,
     ReadFailed,
+    OutsideRoot,
     Binary,
     TooLarge
 }

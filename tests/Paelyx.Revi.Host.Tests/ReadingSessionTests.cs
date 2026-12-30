@@ -1062,6 +1062,376 @@ public sealed class ReadingSessionTests
         Assert.False(dirPending.IsCompleted);
     }
 
+    [Fact]
+    public void RevealActiveFile_ReopensOnlyMissingAncestorsAndKeepsTheEditedTabAfterPreviewingASibling()
+    {
+        var data = new Builder()
+            .WithDirectory("src").WithDirectory("tests").WithFiles("README.md")
+            .WithChildren("src", c => c.WithDirectory("Billing"))
+            .WithChildren("src/Billing", c => c.WithFiles("report.cs", "Report.cs", "Sibling.cs"))
+            .WithChildren("tests", c => c.WithFiles("Report.cs", "Other.cs"));
+        using var session = Prepare(data);
+        MoveTo(session, "src", -1);
+        ExpandAndEnter(session);
+        ExpandAndEnter(session);
+        session.MoveSelection(1);
+        session.OpenSelected();
+        data.CompleteFileRead(0, "root");
+        data.CompleteFileRead(1, "one", "two", "three", "four");
+        session.UpdateReads();
+        var tabs = session.Tabs.ToArray();
+        var active = session.ActiveTab!;
+        var buffer = active.Content;
+        active.IsModified = true;
+        active.Caret = new TextPosition(2, 1);
+        var selection = new TextSelection(new TextPosition(1, 0), active.Caret);
+        active.Selection = selection;
+        session.Scroll(2, 2);
+        session.ScrollHorizontally(8);
+
+        session.FocusTree();
+        MoveTo(session, "src", -1);
+        session.CollapseOrMoveToParent();
+        session.MoveSelection(1);
+        var tests = session.SelectedNode!;
+        ExpandAndEnter(session);
+        session.PreviewSelected();
+        data.CompleteFileRead(2, "test preview");
+        session.UpdateReads();
+        session.MoveSelection(1);
+        var selected = session.SelectedNode;
+        var before = data.DirectoryReads.Count;
+
+        Assert.True(session.RevealActiveFile());
+        session.UpdateReads();
+        session.UpdateReads();
+        Assert.Same(selected, session.SelectedNode);
+        Assert.Equal(data.PathOf("tests/Report.cs"), session.Preview?.Path);
+        Assert.Equal(data.PathOf("src/Billing/Report.cs"), Assert.Single(data.Checks).Path);
+        data.Checks[0].Source.SetResult(null);
+        session.UpdateReads();
+
+        Assert.Equal(active.Path, session.Selected?.Path);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Null(session.Preview);
+        Assert.True(tests.IsExpanded);
+        Assert.True(session.RevealActiveFile());
+        data.Checks[1].Source.SetResult(null);
+        session.UpdateReads();
+        Assert.Equal(active.Path, session.Selected?.Path);
+        Assert.Equal([data.PathOf("src"), data.PathOf("src/Billing")], data.DirectoryReads.Skip(before).Select(r => r.Path));
+        Assert.Equal(3, data.FileReads.Count);
+
+        Assert.True(session.MoveSelection(1));
+        Assert.True(session.PreviewSelected());
+        Assert.Equal(data.PathOf("src/Billing/Sibling.cs"), session.Preview?.Path);
+        Assert.True(session.EscapeTree());
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.Equal(tabs, session.Tabs);
+        Assert.Same(active, session.ActiveTab);
+        Assert.Same(buffer, session.DisplayedContent);
+        Assert.True(active.IsModified);
+        Assert.Equal(selection.Active, active.Caret);
+        Assert.Equal(selection, active.Selection);
+        Assert.Equal((2, 8), (session.FirstLine, session.FirstColumn));
+    }
+
+    [Fact]
+    public void RevealActiveFile_NoTabsLeavesPreviewAndVersionsUntouched()
+    {
+        var data = new Builder().WithFiles("A");
+        using var session = Prepare(data);
+        session.CloseActiveTab();
+        session.PreviewSelected();
+        var preview = session.Preview;
+        var versions = (session.TreeVersion, session.ContentVersion);
+
+        Assert.False(session.RevealActiveFile());
+        Assert.Same(preview, session.Preview);
+        Assert.Equal(versions, (session.TreeVersion, session.ContentVersion));
+        Assert.Empty(data.Checks);
+    }
+
+    [Theory]
+    [InlineData("repo-other/A")]
+    [InlineData("repo/../A")]
+    [InlineData("Z:/A")]
+    public void RevealActiveFile_RejectsOutsidePathsBeforeAnyLookup(string path)
+    {
+        var data = new Builder().WithFilePath("A", path).WithFiles("B");
+        using var session = Prepare(data);
+        session.MoveSelection(1);
+        session.EscapeTree();
+
+        Assert.True(session.RevealActiveFile());
+        Assert.Equal(ReadError.OutsideRoot, session.RevealError);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.Equal("B", session.Selected?.Name);
+        Assert.Empty(data.Checks);
+        Assert.Single(data.DirectoryReads);
+        Assert.Single(data.FileReads);
+    }
+
+    [Theory]
+    [InlineData(ReadError.NotFound)]
+    [InlineData(ReadError.AccessDenied)]
+    [InlineData(ReadError.ReadFailed)]
+    public void RevealActiveFile_FileCheckFailurePreservesPreviewAndClearsStatusOnNavigation(ReadError error)
+    {
+        var data = new Builder().WithFiles("A", "B");
+        using var session = Prepare(data);
+        session.MoveSelection(1);
+        session.PreviewSelected();
+        var preview = session.Preview;
+        var version = session.ContentVersion;
+
+        session.RevealActiveFile();
+        data.Checks[0].Source.SetResult(error);
+        session.UpdateReads();
+
+        Assert.Equal(error, session.RevealError);
+        Assert.Null(session.DirectoryError);
+        Assert.Equal(version, session.ContentVersion);
+        Assert.Same(preview, session.Preview);
+        Assert.Equal("B", session.Selected?.Name);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        session.MoveSelection(-1);
+        Assert.Null(session.RevealError);
+        Assert.Equal(2, data.FileReads.Count);
+    }
+
+    [Fact]
+    public void RevealActiveFile_AwaitsManualExpansionAndRetriesFailedDirectoryOnNextCommand()
+    {
+        var data = new Builder().WithDirectory("src").WithChildren("src", c => c.WithFiles("A"));
+        using var session = PrepareCollapsed(data);
+        data.WithPendingDirectory("src");
+        session.ExpandOrEnterSelected();
+        var pending = session.PendingRead;
+        session.RevealActiveFile();
+        session.RevealActiveFile();
+        Assert.Same(pending, session.PendingRead);
+        Assert.Equal(3, data.DirectoryReads.Count);
+        var read = data.DirectoryReads[^1];
+        Assert.False(read.Token.IsCancellationRequested);
+        read.Source.SetResult(new DirectoryListing(read.Path, [], Error: ReadError.AccessDenied));
+        session.UpdateReads();
+        Assert.Equal("src", session.Selected?.Name);
+        Assert.Equal(ReadError.AccessDenied, session.RevealError);
+        Assert.Empty(data.Checks);
+
+        session.RevealActiveFile();
+        Assert.Null(session.RevealError);
+        data.CompletePendingDirectory("src", c => c.WithFiles("A"));
+        session.UpdateReads();
+        data.Checks[0].Source.SetResult(null);
+        session.UpdateReads();
+        Assert.Equal("A", session.Selected?.Name);
+        Assert.Single(data.FileReads);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RevealActiveFile_MovingDuringExpansionOnlyCancelsOwnedReads(bool manual)
+    {
+        var data = new Builder().WithDirectory("src").WithDirectory("tests").WithChildren("src", c => c.WithFiles("A"));
+        using var session = PrepareCollapsed(data);
+        data.WithPendingDirectory("src");
+        if (manual)
+            session.ExpandOrEnterSelected();
+        session.RevealActiveFile();
+        var read = data.DirectoryReads[^1];
+        session.RevealActiveFile();
+        Assert.Equal(3, data.DirectoryReads.Count);
+        Assert.True(session.MoveSelection(1));
+        Assert.Equal(!manual, read.Token.IsCancellationRequested);
+        data.CompletePendingDirectory("src", c => c.WithFiles("A"));
+        session.UpdateReads();
+        Assert.Equal(manual, session.TreeRows[0].IsExpanded);
+        Assert.Equal("tests", session.Selected?.Name);
+        Assert.Empty(data.Checks);
+        Assert.Null(session.RevealError);
+        Assert.Null(session.PendingRead);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(ReadError.AccessDenied)]
+    public void RevealActiveFile_RepeatedCheckWakesBeforePreviewAndIgnoresLateResults(ReadError? lateError)
+    {
+        var data = new Builder().WithFiles("A", "B");
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, "active");
+        session.UpdateReads();
+        session.MoveSelection(1);
+        session.PreviewSelected();
+        session.RevealActiveFile();
+        var previous = session.PendingRead;
+        session.RevealActiveFile();
+        var pending = session.PendingRead!;
+        Assert.NotSame(previous, pending);
+        Assert.True(data.Checks[0].Token.IsCancellationRequested);
+        data.Checks[1].Source.SetResult(null);
+        Assert.True(pending.IsCompleted);
+        session.UpdateReads();
+        Assert.Equal("A", session.Selected?.Name);
+        Assert.Null(session.Preview);
+        Assert.True(data.FileReads[1].Token.IsCancellationRequested);
+        Assert.Null(session.PendingRead);
+
+        session.MoveSelection(1);
+        data.Checks[0].Source.SetResult(lateError);
+        data.FileReads[1].Source.SetResult(new FilePreview(["late"], lateError));
+        Assert.False(session.UpdateReads());
+        Assert.Null(session.RevealError);
+        Assert.Equal("B", session.Selected?.Name);
+        Assert.Equal(["active"], session.DisplayedContent?.Lines);
+        Assert.Single(data.DirectoryReads);
+        Assert.Equal(2, data.FileReads.Count);
+    }
+
+    [Theory]
+    [InlineData(true, null)]
+    [InlineData(true, ReadError.NotFound)]
+    [InlineData(false, null)]
+    [InlineData(false, ReadError.NotFound)]
+    public void RevealActiveFile_ReturnToSamePathDoesNotReviveRequest(bool reopen, ReadError? lateError)
+    {
+        var data = new Builder().WithFiles("A", "B");
+        using var session = Prepare(data);
+        session.MoveSelection(1);
+        session.OpenSelected();
+        session.RevealActiveFile();
+        if (reopen)
+        {
+            session.CloseActiveTab();
+            session.FocusTree();
+            session.OpenSelected();
+        }
+        else
+        {
+            session.SwitchTab(-1);
+            session.SwitchTab(1);
+        }
+
+        Assert.True(data.Checks[0].Token.IsCancellationRequested);
+        data.Checks[0].Source.SetResult(lateError);
+        session.UpdateReads();
+        Assert.Equal("B", session.ActiveTab?.Name);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.Null(session.RevealError);
+    }
+
+    [Fact]
+    public void RevealActiveFile_UsesCurrentRowIndexAfterUnrelatedDirectoryFinishes()
+    {
+        var data = new Builder().WithDirectory("top").WithPendingDirectory("top").WithFiles("A", "B");
+        using var session = Prepare(data);
+        session.MoveSelection(-1);
+        session.ExpandOrEnterSelected();
+        session.EscapeTree();
+        session.RevealActiveFile();
+        data.Checks[0].Source.SetResult(null);
+        data.CompletePendingDirectory("top", c => c.WithFiles("A", "B"));
+        session.UpdateReads();
+
+        Assert.Equal(data.PathOf("A"), session.Selected?.Path);
+        Assert.Equal(3, session.SelectedIndex);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(ReadError.AccessDenied)]
+    public void RevealActiveFile_OldDirectoryCannotReplaceNewChildrenOrReportErrors(ReadError? error)
+    {
+        var data = new Builder().WithDirectory("src").WithChildren("src", c => c.WithFiles("A"));
+        using var session = PrepareCollapsed(data);
+        data.WithPendingDirectory("src");
+        session.RevealActiveFile();
+        var stale = data.DirectoryReads[^1];
+        session.EscapeTree();
+        Assert.True(stale.Token.IsCancellationRequested);
+
+        session.RevealActiveFile();
+        data.CompletePendingDirectory("src", c => c.WithFiles("A", "B"));
+        session.UpdateReads();
+        data.Checks[0].Source.SetResult(null);
+        session.UpdateReads();
+        Assert.Equal("A", session.Selected?.Name);
+        session.MoveSelection(1);
+        session.EscapeTree();
+        stale.Source.SetResult(new DirectoryListing(stale.Path, [], Error: error));
+
+        Assert.False(session.UpdateReads());
+        Assert.Equal("B", session.Selected?.Name);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.Null(session.RevealError);
+        Assert.Null(session.PendingRead);
+    }
+
+    [Theory]
+    [InlineData("a", false)]
+    [InlineData("A", true)]
+    public void RevealActiveFile_StopsWhenTheReloadedLeafHasDifferentCaseOrType(string name, bool directory)
+    {
+        var data = new Builder().WithDirectory("src").WithChildren("src", c => c.WithFiles("A"));
+        using var session = PrepareCollapsed(data);
+        data.WithChildren("src", c =>
+        {
+            if (directory)
+                c.WithDirectory(name);
+            else
+                c.WithFiles(name);
+        });
+        session.EscapeTree();
+        session.RevealActiveFile();
+        session.UpdateReads();
+
+        Assert.Equal(ReadError.NotFound, session.RevealError);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.Equal("src", session.Selected?.Name);
+        Assert.Empty(data.Checks);
+        Assert.Single(data.FileReads);
+        Assert.Null(session.PendingRead);
+    }
+
+    [Fact]
+    public void RevealActiveFile_DisposeCancelsFileCheck()
+    {
+        var data = new Builder().WithFiles("A");
+        var session = Prepare(data);
+        session.RevealActiveFile();
+        session.Dispose();
+
+        Assert.True(data.Checks[0].Token.IsCancellationRequested);
+        data.Checks[0].Source.SetResult(ReadError.NotFound);
+        Assert.False(session.UpdateReads());
+        Assert.Null(session.PendingRead);
+        Assert.Null(session.RevealError);
+    }
+
+    private static ReadingSession PrepareCollapsed(Builder data)
+    {
+        var session = Prepare(data);
+        ExpandAndEnter(session);
+        session.OpenSelected();
+        data.CompleteFileRead(0, "active");
+        session.UpdateReads();
+        session.FocusTree();
+        session.CollapseOrMoveToParent();
+        session.CollapseOrMoveToParent();
+        return session;
+    }
+
+    private static void ExpandAndEnter(ReadingSession session)
+    {
+        Assert.True(session.ExpandOrEnterSelected());
+        session.UpdateReads();
+        Assert.True(session.ExpandOrEnterSelected());
+    }
+
     private static void MoveTo(ReadingSession session, string name, int direction)
     {
         for (var steps = 0; steps < session.TreeRows.Count; steps++)
@@ -1089,6 +1459,7 @@ public sealed class ReadingSessionTests
         private string? _requested;
 
         public string Root { get; } = "repo";
+        public List<(string Path, CancellationToken Token, TaskCompletionSource<ReadError?> Source)> Checks { get; } = [];
         public List<(string Path, CancellationToken Token, TaskCompletionSource<FilePreview> Source)> FileReads { get; } = [];
         public List<(string Path, CancellationToken Token, TaskCompletionSource<DirectoryListing> Source)> DirectoryReads { get; } = [];
 
@@ -1103,6 +1474,12 @@ public sealed class ReadingSessionTests
         public Builder WithFiles(params string[] names)
         {
             _rootEntries.AddRange(names.Select(name => new ProjectEntry(name, PathOf(name), false)));
+            return this;
+        }
+
+        public Builder WithFilePath(string name, string path)
+        {
+            _rootEntries.Add(new ProjectEntry(name, path, false));
             return this;
         }
 
@@ -1173,6 +1550,13 @@ public sealed class ReadingSessionTests
             }
 
             source.SetResult(new DirectoryListing(startPath, []));
+            return source.Task;
+        }
+
+        public Task<ReadError?> CheckFileAsync(string path, CancellationToken token)
+        {
+            var source = new TaskCompletionSource<ReadError?>();
+            Checks.Add((path, token, source));
             return source.Task;
         }
 
