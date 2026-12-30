@@ -265,7 +265,7 @@ public sealed class ReadingSession : IDisposable
                 : child.Entry.Name == request.Parts[depth]);
             if (node is null || node.Entry.IsDirectory == last)
             {
-                if (!freshlyLoaded && !request.Refreshed)
+                if (!freshlyLoaded)
                 {
                     StartFileCheck(request, target: null, parent, pendingMerges: null);
                     return;
@@ -277,12 +277,6 @@ public sealed class ReadingSession : IDisposable
 
             if (last)
             {
-                if (request.Verified)
-                {
-                    CompleteReveal(request.Tab, node);
-                    return;
-                }
-
                 StartFileCheck(request, node, refreshParent: null, pendingMerges: null);
                 return;
             }
@@ -417,14 +411,14 @@ public sealed class ReadingSession : IDisposable
         {
             var cts = new CancellationTokenSource();
             var nextRefresh = new RefreshRead(Parent: null, match.Path, refresh.Depth + 1, _reader.ReadDirectoryAsync(match.Path, cts.Token), cts);
-            _reveal = request with { Refresh = nextRefresh, PendingMerges = merges, Refreshed = true };
+            _reveal = request with { Refresh = nextRefresh, PendingMerges = merges };
             _pendingDirty = true;
             return;
         }
 
         if (!request.Verified)
         {
-            StartFileCheck(request with { PendingMerges = merges, Refreshed = true }, target: null, refreshParent: null, merges);
+            StartFileCheck(request with { PendingMerges = merges }, target: null, refreshParent: null, merges);
             return;
         }
 
@@ -1159,7 +1153,6 @@ public sealed class ReadingSession : IDisposable
         public FileCheck? Check { get; init; }
         public RefreshRead? Refresh { get; init; }
         public IReadOnlyList<PendingMerge>? PendingMerges { get; init; }
-        public bool Refreshed { get; init; }
         public bool Verified { get; init; }
     }
 
