@@ -47,7 +47,7 @@ def tree_fixture(data):
             (branch / f"file-{f:03}.txt").write_text("\r\n".join(lines), encoding="utf8")
 
 
-def series(baseline, stress, unicode, tree, candidate_first):
+def series(baseline, stress, unicode, tree, candidate_first, baseline_manual):
     folder = ROOT / "artifacts/measurements" / uuid.uuid4().hex[:12]
     folder.mkdir(parents=True)
     print(folder, flush=True)
@@ -62,6 +62,7 @@ def series(baseline, stress, unicode, tree, candidate_first):
     versions["stress"] = stress
     versions["unicode"] = unicode
     versions["tree"] = tree
+    versions["baseline_manual"] = baseline_manual
     versions["commit"] = sp.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     versions["dirty"] = bool(sp.check_output(["git", "status", "--porcelain"], cwd=ROOT))
     versions["assembly_sha256"] = {
@@ -98,7 +99,7 @@ def record(folder):
             flags.append("--stress")
         if versions.get("tree"):
             flags.append("--tree")
-        if app == "revi":
+        if app == "revi" or (app == "baseline" and versions.get("baseline_manual")):
             flags.append("--manual")
         sp.run(["wezterm", "record", "-o", str(prefix.with_suffix(".cast")),
                 "--cwd", versions["data_dir"], "--", sys.executable, __file__,
@@ -228,6 +229,24 @@ def feed_tree(prefix, exe):
         esc_stamp = key(27, 1, 27, 0)
         until(esc_stamp + .3)
 
+        # Open file-003.txt so tabs are [README.md, file-002.txt, file-003.txt], then measure Ctrl+Alt+Left/Right and Alt+X
+        key(49, 2, 0, 2)  # Alt+1
+        time.sleep(.1)
+        key(40, 80); time.sleep(.08)  # file-002.txt
+        key(40, 80); time.sleep(.08)  # file-003.txt
+        key(13, 28, 13, 0)            # Enter -> open file-003.txt
+        time.sleep(.3)
+
+        # Ctrl+Alt+Left -> file-002.txt (flags: LEFT_CTRL 0x08 | LEFT_ALT 0x02 | ENHANCED 0x100 = 266)
+        tab_switch_left = key(37, 75, 0, 266)
+        until(tab_switch_left + .25)
+        # Ctrl+Alt+Right -> file-003.txt
+        tab_switch_right = key(39, 77, 0, 266)
+        until(tab_switch_right + .25)
+        # Alt+X -> close file-003.txt -> activates left neighbor file-002.txt (VK_X = 88, scan = 45, LEFT_ALT = 2)
+        tab_close = key(88, 45, 0, 2)
+        until(tab_close + .25)
+
         b_mark = marker(1)
         time.sleep(.3)
         steady = [sample(p)]
@@ -244,6 +263,7 @@ def feed_tree(prefix, exe):
         exe=exe, mode="tree", markers=[a, b_mark], busy=busy, steady=steady, exit=p.returncode,
         peak_bytes=peak, settled_bytes=settled, expands=expands, branch_jumps=branch_jumps,
         space=space_stamp, enter=enter_stamp, space2=space2_stamp, esc=esc_stamp,
+        tab_switch_left=tab_switch_left, tab_switch_right=tab_switch_right, tab_close=tab_close,
     )
     prefix.with_suffix(".json").write_text(json.dumps(payload, indent=2))
 
@@ -345,10 +365,11 @@ if __name__ == "__main__":
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--baseline", type=Path, help="Saved Release Revi executable")
+        parser.add_argument("--baseline-manual", action="store_true", help="Treat the baseline executable as Mode A (explicit Space/Enter)")
         parser.add_argument("--candidate-first", action="store_true", help="Swap the Revi builds for a follow-up series")
         mode = parser.add_mutually_exclusive_group()
         mode.add_argument("--stress", action="store_true", help="Revi only, with large, binary and oversized files")
         mode.add_argument("--unicode", action="store_true", help="Revi only, with long lines, Up, paging and panning")
         mode.add_argument("--tree", action="store_true", help="Revi only, wide branch expand, Ctrl+Up/Down, Space, Enter and Esc")
         args = parser.parse_args()
-        series(args.baseline, args.stress, args.unicode, args.tree, args.candidate_first)
+        series(args.baseline, args.stress, args.unicode, args.tree, args.candidate_first, args.baseline_manual)

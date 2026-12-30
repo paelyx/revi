@@ -27,7 +27,9 @@ Pass a subdirectory or a file to open it directly.
 | → | Expand a directory, or move to its first child; pan right in the document |
 | ← | Collapse an expanded directory, or move to its parent; pan left in the document |
 | Space | Show a single temporary preview for the selected file while staying in the tree |
-| Enter | Dismiss any preview, open or activate the selected file tab and focus the document |
+| Enter | Expand a directory or move to its first child; on a file, dismiss any preview, open or activate its tab and focus the document |
+| Ctrl+Alt+← / Ctrl+Alt+→ | Switch to the previous or next open tab |
+| Alt+X | Close the active tab |
 | Esc | Dismiss any preview in the tree and return focus to the active document |
 | PgUp / PgDn | Page through the file tree when focused there, or scroll the document by one page |
 | Ctrl+Q | Return to the shell |

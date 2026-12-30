@@ -25,6 +25,19 @@ internal sealed class MainWindow(ReadingSession session)
         if (key is { Key: ConsoleKey.D1, Modifiers: ConsoleModifiers.Alt })
             return session.FocusTree();
 
+        if (key is { Key: ConsoleKey.X, Modifiers: ConsoleModifiers.Alt })
+            return session.CloseActiveTab();
+
+        if (key.Modifiers == (ConsoleModifiers.Control | ConsoleModifiers.Alt))
+        {
+            return key.Key switch
+            {
+                ConsoleKey.LeftArrow => session.SwitchTab(-1),
+                ConsoleKey.RightArrow => session.SwitchTab(1),
+                _ => false
+            };
+        }
+
         if (session.Focus == SessionFocus.Tree)
             return HandleTree(key);
 
@@ -94,6 +107,7 @@ internal sealed class MainWindow(ReadingSession session)
         _hasContent = session.DisplayedContent is { Error: null, Lines.Count: > 0 };
         DrawTabs(left + 2, right);
         DrawContent(left + 2, right);
+        DrawStatus(width, height - 1);
         return _frame.Flush();
     }
 
@@ -472,16 +486,20 @@ internal sealed class MainWindow(ReadingSession session)
 
     private (string Hints, int SlotWidth) SelectStatusHints(int innerWidth)
     {
-        const string treeFull = "↑↓ Move   Ctrl+↑↓ Branch   ←→ Fold   Space Preview   Enter Open   Esc Back   Ctrl+Q Quit";
-        const string treeMedium = "↑↓ Move   ←→ Fold   Space Preview   Enter Open   Ctrl+Q Quit";
-        const string docFull = "Alt+1 Tree   ↑↓/PgUp/PgDn Scroll   ←→ Pan   Ctrl+Q Quit";
-        const string docMedium = "Alt+1 Tree   PgUp/PgDn Scroll   ←→ Pan   Ctrl+Q Quit";
+        const string treeFull = "↑↓ Move   Ctrl+↑↓ Branch   ←→ Fold   Space Preview   Enter Open   Ctrl+Alt+←→ Tabs   Alt+X Close   Esc Back   Ctrl+Q Quit";
+        const string treeMedium = "↑↓ Move   ←→ Fold   Space Preview   Enter Open   Alt+X Close   Ctrl+Q Quit";
+        const string docFull = "Alt+1 Tree   Ctrl+Alt+←→ Tabs   Alt+X Close   ↑↓/PgUp/PgDn Scroll   ←→ Pan   Ctrl+Q Quit";
+        const string docMedium = "Alt+1 Tree   Ctrl+Alt+←→ Tabs   Alt+X Close   PgUp/PgDn Scroll   Ctrl+Q Quit";
         const string narrow = "Ctrl+Q Quit";
 
-        if (innerWidth >= treeFull.Length + 16)
-            return (session.Focus == SessionFocus.Tree ? treeFull : docFull, treeFull.Length);
-        if (innerWidth >= treeMedium.Length + 12)
-            return (session.Focus == SessionFocus.Tree ? treeMedium : docMedium, treeMedium.Length);
+        var fullSlot = Math.Max(treeFull.Length, docFull.Length);
+        if (innerWidth >= fullSlot + 16)
+            return (session.Focus == SessionFocus.Tree ? treeFull : docFull, fullSlot);
+
+        var mediumSlot = Math.Max(treeMedium.Length, docMedium.Length);
+        if (innerWidth >= mediumSlot + 12)
+            return (session.Focus == SessionFocus.Tree ? treeMedium : docMedium, mediumSlot);
+
         return (narrow, narrow.Length);
     }
 

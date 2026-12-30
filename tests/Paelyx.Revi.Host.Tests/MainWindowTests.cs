@@ -174,8 +174,8 @@ public sealed class MainWindowTests
         // Height 6 => Rows = 3
         window.Render(80, 6);
 
-        // Expand d1 (row 0)
-        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        // Expand d1 (row 0) via Enter just like Right arrow
+        Assert.True(window.Handle(Key(ConsoleKey.Enter)));
         session.UpdateReads();
         window.Render(80, 6);
 
@@ -340,6 +340,69 @@ public sealed class MainWindowTests
         var tabFrame = window.Render(60, 6);
         Assert.Contains("界_тест_👩‍💻.txt", tabFrame);
         Assert.Contains("┐", tabFrame);
+    }
+
+    [Fact]
+    public void Handle_TabSwitchAndCloseShortcutsWorkInBothPanesEnRuAndNarrowWindow()
+    {
+        var data = new Builder()
+            .WithFile("alpha.cs", "alpha body")
+            .WithFile("beta.cs", "beta body")
+            .WithFile("gamma.cs", "gamma body")
+            .WithFile("delta.cs", "delta body");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+
+        // Open all 4 tabs in order
+        for (var i = 0; i < 3; i++)
+        {
+            window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt));
+            window.Handle(Key(ConsoleKey.DownArrow));
+            window.Handle(Key(ConsoleKey.Enter));
+            session.UpdateReads();
+        }
+
+        // Render in a narrow window where not all 4 tabs fit simultaneously
+        var initialNarrow = window.Render(38, 8);
+        Assert.Contains("delta.cs", initialNarrow);
+        Assert.Contains("…", initialNarrow);
+
+        // Non-matching modifier combinations are ignored
+        Assert.False(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Control)));
+        Assert.False(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Alt)));
+        Assert.False(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Control | ConsoleModifiers.Alt | ConsoleModifiers.Shift)));
+        Assert.False(window.Handle(Key(ConsoleKey.X, ConsoleModifiers.Control | ConsoleModifiers.Alt)));
+
+        // Ctrl+Alt+Right wraps delta -> alpha and reveals alpha.cs in narrow tab bar
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Control | ConsoleModifiers.Alt)));
+        var switchedToAlpha = window.Render(38, 8);
+        Assert.Equal("alpha.cs", session.ActiveTab?.Name);
+        Assert.Contains("alpha.cs", switchedToAlpha);
+        Assert.Contains("alpha body", switchedToAlpha);
+
+        // Ctrl+Alt+Left from Tree wraps alpha -> delta and focuses Document
+        Assert.True(window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt)));
+        Assert.True(window.Handle(Key(ConsoleKey.LeftArrow, ConsoleModifiers.Control | ConsoleModifiers.Alt)));
+        Assert.Equal("delta.cs", session.ActiveTab?.Name);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+
+        // Alt+X with Russian KeyChar ('ч') still closes active tab via ConsoleKey.X + Alt
+        var altXRu = new ConsoleKeyInfo('ч', ConsoleKey.X, shift: false, alt: true, control: false);
+        Assert.True(window.Handle(altXRu));
+        var afterClose = window.Render(38, 8);
+        Assert.Equal(["alpha.cs", "beta.cs", "gamma.cs"], session.Tabs.Select(tab => tab.Name));
+        Assert.Equal("gamma.cs", session.ActiveTab?.Name);
+        Assert.Contains("gamma body", afterClose);
+
+        // Close remaining 3 tabs -> clears content area and restores Tree focus
+        Assert.True(window.Handle(Key(ConsoleKey.X, ConsoleModifiers.Alt)));
+        Assert.True(window.Handle(Key(ConsoleKey.X, ConsoleModifiers.Alt)));
+        Assert.True(window.Handle(Key(ConsoleKey.X, ConsoleModifiers.Alt)));
+        var emptyFrame = window.Render(38, 8);
+        Assert.Empty(session.Tabs);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Contains(TerminalTheme.Cursor, emptyFrame);
+        Assert.Contains("\e[2;14H\e[23X", emptyFrame);
     }
 
     private static ConsoleKeyInfo Key(ConsoleKey key, ConsoleModifiers modifiers = 0) =>

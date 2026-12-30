@@ -355,6 +355,10 @@ def examine_tree(path, data):
     jump_lat = []
     jump_idx = 0
     space_lat = enter_lat = esc_lat = None
+    tab_switch_lat = []
+    tab_close_lat = None
+    has_tab_ops = "tab_switch_left" in data
+    sw_left_done = sw_right_done = False
     total_bytes = 0
 
     for when, body, size in frames(path, data["markers"], initial_check=False):
@@ -387,10 +391,26 @@ def examine_tree(path, data):
             if "Branch 04 file 002 line 001" in screen.line(2, 62, 292):
                 esc_lat = (when - data["esc"]) * 1000
 
+        if has_tab_ops:
+            if not sw_left_done and when >= data["tab_switch_left"]:
+                if "Branch 04 file 002 line 001" in screen.line(2, 62, 292):
+                    tab_switch_lat.append((when - data["tab_switch_left"]) * 1000)
+                    sw_left_done = True
+            if not sw_right_done and when >= data["tab_switch_right"]:
+                if "Branch 04 file 003 line 001" in screen.line(2, 62, 292):
+                    tab_switch_lat.append((when - data["tab_switch_right"]) * 1000)
+                    sw_right_done = True
+            if tab_close_lat is None and when >= data["tab_close"]:
+                if "Branch 04 file 002 line 001" in screen.line(2, 62, 292) and "file-003.txt" not in screen.line(1, 61, 293):
+                    tab_close_lat = (when - data["tab_close"]) * 1000
+
     require(len(expand_lat) == len(expands), f"Missing expand frames: {expand_lat}")
     require(jump_idx == len(jumps), f"Missed Ctrl+Up/Down jumps: {jump_idx}/{len(jumps)}")
     require(space_lat is not None and enter_lat is not None and esc_lat is not None,
             f"Missing Space/Enter/Esc frames: {(space_lat, enter_lat, esc_lat)}")
+    if has_tab_ops:
+        require(len(tab_switch_lat) == 2 and tab_close_lat is not None,
+                f"Missing tab switch/close frames: {(tab_switch_lat, tab_close_lat)}")
 
     metrics = dict(
         expand_wide=list(expand_lat.values()),
@@ -405,6 +425,9 @@ def examine_tree(path, data):
         peak_mib=[data["peak_bytes"] / 2**20],
         settled_mib=[data["settled_bytes"] / 2**20],
     )
+    if has_tab_ops:
+        metrics["tab_switch"] = tab_switch_lat
+        metrics["tab_close"] = [tab_close_lat]
     result = dict(mode="tree", branch_jumps=len(jump_lat), metrics={k: stats(v) for k, v in metrics.items()})
     path.with_suffix(".results.json").write_text(json.dumps(result, indent=2))
     print(path.stem, f"[tree] {len(jump_lat)}/{len(jumps)} branch jumps, {len(expand_lat)}/4 wide expands",

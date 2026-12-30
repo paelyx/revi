@@ -531,13 +531,54 @@ public sealed class ReadingSessionTests
     }
 
     [Fact]
-    public void SpaceAndEnterOnDirectory_AndEscWithoutDocument_LeaveFocusInTree()
+    public void EnterOnDirectory_ExpandsAndMovesToFirstChildWhileKeepingTreeFocusAndPreview()
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithDirectory("empty")
+            .WithFiles("A.cs")
+            .WithChildren("src", children => children.WithFiles("Program.cs"))
+            .WithChildren("empty", _ => { });
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, ["A"]);
+        session.UpdateReads();
+
+        // Preview A.cs, then select src
+        Assert.True(session.PreviewSelected());
+        while (session.Selected?.Name != "src")
+            session.MoveSelection(-1);
+
+        // Space on directory is still a no-op
+        Assert.False(session.PreviewSelected());
+
+        // Enter on collapsed directory expands it like Right arrow, keeping Tree focus and preview intact
+        Assert.True(session.OpenSelected());
+        session.UpdateReads();
+        Assert.Equal(TreeNodeState.Expanded, session.SelectedNode!.State);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Equal("A.cs", session.Preview?.RelativePath);
+
+        // Second Enter on expanded directory moves selection to first child
+        Assert.True(session.OpenSelected());
+        Assert.Equal("Program.cs", session.Selected?.Name);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+
+        // Enter on empty expanded directory returns false
+        while (session.Selected?.Name != "empty")
+            session.MoveSelection(1);
+        Assert.True(session.OpenSelected());
+        session.UpdateReads();
+        Assert.True(session.SelectedNode.IsEmpty);
+        Assert.False(session.OpenSelected());
+    }
+
+    [Fact]
+    public void SpaceAndEscWithoutDocument_LeaveFocusInTree()
     {
         var data = new Builder().WithDirectory("src");
         using var session = Prepare(data);
 
         Assert.False(session.PreviewSelected());
-        Assert.False(session.OpenSelected());
         Assert.False(session.EscapeTree());
         Assert.Equal(SessionFocus.Tree, session.Focus);
         Assert.Empty(session.Tabs);
@@ -714,6 +755,255 @@ public sealed class ReadingSessionTests
         Assert.Null(session.Preview);
         Assert.Equal(SessionFocus.Tree, session.Focus);
         Assert.Null(session.ActiveTab);
+    }
+
+    [Fact]
+    public void SwitchTab_CyclesCircularlyPreservingStateAndTreeSelectionWithoutRereading()
+    {
+        var data = new Builder().WithFiles("A.cs", "B.cs", "C.cs", "D.cs");
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, ["a1", "a2", "a3", "a4"]);
+        session.UpdateReads();
+
+        // With 1 tab, switching does nothing (even with preview open)
+        session.MoveSelection(1); // B.cs
+        session.PreviewSelected();
+        Assert.False(session.SwitchTab(1));
+        Assert.False(session.SwitchTab(-1));
+        Assert.NotNull(session.Preview);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+
+        // Open B.cs and C.cs -> Tabs: [A, B, C]
+        Assert.True(session.OpenSelected()); // B.cs
+        data.CompleteFileRead(2, ["b1", "b2", "b3", "b4"]);
+        session.UpdateReads();
+
+        session.FocusTree();
+        session.MoveSelection(1); // C.cs
+        Assert.True(session.OpenSelected()); // C.cs
+        data.CompleteFileRead(3, ["c1", "c2", "c3", "c4"]);
+        session.UpdateReads();
+
+        // Give each tab distinct buffer/caret/selection/scroll state
+        var tabA = session.Tabs[0];
+        var tabB = session.Tabs[1];
+        var tabC = session.Tabs[2];
+        tabA.SetBuffer(["a edited 1", "a edited 2", "a edited 3"], isModified: true);
+        tabA.SetCaret(new TextPosition(2, 4));
+        tabA.SetSelection(new TextSelection(new TextPosition(1, 0), new TextPosition(2, 4)));
+        tabA.Scroll(1, 2);
+        tabA.ScrollHorizontally(8);
+        tabB.SetCaret(new TextPosition(1, 2));
+        tabB.Scroll(2, 2);
+        tabC.SetCaret(new TextPosition(3, 1));
+        tabC.Scroll(1, 2);
+
+        // Return to tree, move selection to D.cs, activate A.cs
+        session.FocusTree();
+        session.MoveSelection(1); // D.cs
+        Assert.Equal("D.cs", session.Selected?.Name);
+        var readsBefore = data.FileReads.Count;
+
+        // Forward cycle from C -> A -> B -> C -> A
+        Assert.True(session.SwitchTab(1));
+        Assert.Same(tabA, session.ActiveTab);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.Equal("D.cs", session.Selected?.Name);
+
+        Assert.True(session.SwitchTab(1));
+        Assert.Same(tabB, session.ActiveTab);
+
+        Assert.True(session.SwitchTab(1));
+        Assert.Same(tabC, session.ActiveTab);
+
+        Assert.True(session.SwitchTab(1));
+        Assert.Same(tabA, session.ActiveTab);
+
+        // Reverse cycle A -> C -> B -> A
+        Assert.True(session.SwitchTab(-1));
+        Assert.Same(tabC, session.ActiveTab);
+        Assert.True(session.SwitchTab(-1));
+        Assert.Same(tabB, session.ActiveTab);
+        Assert.True(session.SwitchTab(-1));
+        Assert.Same(tabA, session.ActiveTab);
+
+        // Verify order, buffers, positions and zero extra reads
+        Assert.Equal(["A.cs", "B.cs", "C.cs"], session.Tabs.Select(tab => tab.Name));
+        Assert.Equal(readsBefore, data.FileReads.Count);
+        Assert.True(tabA.IsModified);
+        Assert.Equal(["a edited 1", "a edited 2", "a edited 3"], tabA.Content!.Lines);
+        Assert.Equal(new TextPosition(2, 4), tabA.Caret);
+        Assert.Equal(new TextSelection(new TextPosition(1, 0), new TextPosition(2, 4)), tabA.Selection);
+        Assert.Equal((1, 8), (tabA.FirstLine, tabA.FirstColumn));
+        Assert.Equal((2, 0), (tabB.FirstLine, tabB.FirstColumn));
+        Assert.Equal((1, 0), (tabC.FirstLine, tabC.FirstColumn));
+    }
+
+    [Fact]
+    public void SwitchTab_WithActivePreview_DismissesPreviewAndSkipsPreviewInCycle()
+    {
+        var data = new Builder().WithFiles("A.cs", "B.cs", "C.cs", "D.cs");
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, ["A"]);
+        session.UpdateReads();
+
+        session.MoveSelection(1); // B
+        session.OpenSelected();
+        data.CompleteFileRead(1, ["B"]);
+        session.UpdateReads();
+
+        session.FocusTree();
+        session.MoveSelection(1); // C
+        session.OpenSelected();
+        data.CompleteFileRead(2, ["C"]);
+        session.UpdateReads();
+
+        // Activate B, return to tree, preview D with Space
+        Assert.True(session.SwitchTab(-1));
+        Assert.Equal("B.cs", session.ActiveTab?.Name);
+        session.FocusTree();
+        session.MoveSelection(1); // D
+        Assert.True(session.PreviewSelected());
+        data.CompleteFileRead(3, ["D"]);
+        session.UpdateReads();
+        Assert.Equal("D.cs", session.Preview?.RelativePath);
+
+        // Ctrl+Alt+Right from B while previewing D -> dismisses preview D, shows C with Document focus
+        Assert.True(session.SwitchTab(1));
+        Assert.Null(session.Preview);
+        Assert.Equal("C.cs", session.ActiveTab?.Name);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.Equal(["A.cs", "B.cs", "C.cs"], session.Tabs.Select(tab => tab.Name));
+    }
+
+    [Fact]
+    public void SwitchTab_WithZeroTabs_DoesNothing()
+    {
+        var data = new Builder().WithDirectory("src");
+        using var session = Prepare(data);
+
+        Assert.False(session.SwitchTab(1));
+        Assert.False(session.SwitchTab(-1));
+        Assert.False(session.CloseActiveTab());
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+    }
+
+    [Fact]
+    public void CloseActiveTab_ClosesActiveTabDismissesPreviewSelectsNeighborAndReturnsToTreeWhenEmpty()
+    {
+        var data = new Builder().WithFiles("A.cs", "B.cs", "C.cs", "D.cs");
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, ["A"]);
+        session.UpdateReads();
+
+        session.MoveSelection(1); // B
+        session.OpenSelected();
+        data.CompleteFileRead(1, ["B"]);
+        session.UpdateReads();
+
+        session.FocusTree();
+        session.MoveSelection(1); // C
+        session.OpenSelected();
+        data.CompleteFileRead(2, ["C"]);
+        session.UpdateReads();
+
+        // Activate B, return to tree, select D and preview D
+        Assert.True(session.SwitchTab(-1));
+        Assert.Equal("B.cs", session.ActiveTab?.Name);
+        session.FocusTree();
+        session.MoveSelection(1); // D
+        session.PreviewSelected();
+        data.CompleteFileRead(3, ["D"]);
+        session.UpdateReads();
+
+        // Alt+X in Tree closes active tab B (even though D is selected & previewed), activates right neighbor C, keeps Tree focus
+        Assert.True(session.CloseActiveTab());
+        Assert.Null(session.Preview);
+        Assert.Equal(["A.cs", "C.cs"], session.Tabs.Select(tab => tab.Name));
+        Assert.Equal("C.cs", session.ActiveTab?.Name);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+
+        // Move focus to Document (by switching to A then back to C), close C -> activates left neighbor A, stays in Document focus
+        Assert.True(session.SwitchTab(-1)); // A (focus Document)
+        Assert.True(session.SwitchTab(1));  // C (focus Document)
+        Assert.True(session.CloseActiveTab());
+        Assert.Equal(["A.cs"], session.Tabs.Select(tab => tab.Name));
+        Assert.Equal("A.cs", session.ActiveTab?.Name);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+
+        // Close last tab A -> clears reading area and returns focus to Tree; Enter re-opens selected file D
+        Assert.True(session.CloseActiveTab());
+        Assert.Empty(session.Tabs);
+        Assert.Null(session.ActiveTab);
+        Assert.Null(session.DisplayedContent);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+
+        Assert.True(session.OpenSelected());
+        Assert.Equal(["D.cs"], session.Tabs.Select(tab => tab.Name));
+        Assert.Equal(SessionFocus.Document, session.Focus);
+    }
+
+    [Fact]
+    public void CloseActiveTab_ModifiedTab_IsProtectedAndLeavesPreviewAndStateUnchanged()
+    {
+        var data = new Builder().WithFiles("A.cs", "B.cs");
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, ["A"]);
+        session.UpdateReads();
+
+        session.ActiveTab!.SetBuffer(["dirty A"], isModified: true);
+        session.MoveSelection(1); // B
+        session.PreviewSelected();
+        data.CompleteFileRead(1, ["B"]);
+        session.UpdateReads();
+
+        Assert.False(session.CloseActiveTab());
+        Assert.Single(session.Tabs);
+        Assert.Equal("A.cs", session.ActiveTab.Name);
+        Assert.Equal("B.cs", session.Preview?.RelativePath);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(ReadError.AccessDenied)]
+    public void CloseActiveTab_WhileLoadingAndReopen_CancelsOnlyClosedTabReadAndIgnoresLateResults(ReadError? lateError)
+    {
+        var data = new Builder().WithFiles("A.cs", "B.cs");
+        using var session = Prepare(data);
+        var readA = data.FileReads[0]; // A still loading
+
+        session.MoveSelection(1); // B
+        Assert.True(session.OpenSelected()); // B starts loading (read 1)
+        var readB1 = data.FileReads[1];
+        Assert.NotNull(session.PendingRead);
+
+        // Close B while both A and B are loading -> cancels ONLY B's read, keeps A's read alive
+        Assert.True(session.CloseActiveTab());
+        Assert.True(readB1.Token.IsCancellationRequested);
+        Assert.False(readA.Token.IsCancellationRequested);
+        Assert.Same(readA.Source.Task, session.PendingRead);
+
+        // Reopen B -> starts a new read (read 2)
+        session.FocusTree();
+        Assert.True(session.OpenSelected());
+        var readB2 = data.FileReads[2];
+
+        // Complete fresh read B2, then complete stale read B1 late (data or error) -> ignored!
+        var expectedB = new FilePreview(["fresh B"]);
+        readB2.Source.SetResult(expectedB);
+        session.UpdateReads();
+        readB1.Source.SetResult(new(["stale B"], lateError));
+        session.UpdateReads();
+
+        Assert.Same(expectedB, session.ActiveTab?.Content);
+
+        // A's background read still finishes cleanly while B is active
+        var expectedA = new FilePreview(["ready A"]);
+        readA.Source.SetResult(expectedA);
+        session.UpdateReads();
+        Assert.Same(expectedA, session.Tabs[0].Content);
+        Assert.Null(session.PendingRead);
     }
 
     [Fact]

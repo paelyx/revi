@@ -346,14 +346,71 @@ public sealed class ReadingSession : IDisposable
 
     public bool OpenSelected()
     {
-        if (SelectedNode is not { Entry.IsDirectory: false } node)
+        if (SelectedNode is not { } node)
             return false;
+
+        if (node.Entry.IsDirectory)
+            return ExpandOrEnterSelected();
 
         var previousPreview = Preview;
         ClearPreview();
         OpenTabForNode(node, previousPreview);
         Focus = SessionFocus.Document;
         TreeVersion++;
+        ContentVersion++;
+        return true;
+    }
+
+    public bool SwitchTab(int direction)
+    {
+        if (direction == 0 || _tabs.Count <= 1 || ActiveTab is null)
+            return false;
+
+        var currentIndex = _tabs.IndexOf(ActiveTab);
+        if (currentIndex < 0)
+            return false;
+
+        var nextIndex = (currentIndex + Math.Sign(direction) + _tabs.Count) % _tabs.Count;
+        ClearPreview();
+        ActiveTab = _tabs[nextIndex];
+        if (Focus != SessionFocus.Document)
+        {
+            Focus = SessionFocus.Document;
+            TreeVersion++;
+        }
+
+        ContentVersion++;
+        return true;
+    }
+
+    public bool CloseActiveTab()
+    {
+        if (ActiveTab is not { } tab || tab.IsModified)
+            return false;
+
+        var index = _tabs.IndexOf(tab);
+        if (index < 0)
+            return false;
+
+        CancelTabRead(tab);
+        tab.ClearPendingRead();
+        ClearPreview();
+        _tabs.RemoveAt(index);
+
+        if (_tabs.Count == 0)
+        {
+            ActiveTab = null;
+            if (Focus != SessionFocus.Tree)
+            {
+                Focus = SessionFocus.Tree;
+                TreeVersion++;
+            }
+        }
+        else
+        {
+            ActiveTab = _tabs[index < _tabs.Count ? index : index - 1];
+        }
+
         ContentVersion++;
         return true;
     }
@@ -468,6 +525,16 @@ public sealed class ReadingSession : IDisposable
 
     private void OnTabBufferChanged(DocumentTab tab)
     {
+        CancelTabRead(tab);
+
+        if (Preview is { } preview && ReferenceEquals(preview.SourceTab, tab) && tab.Content is not null)
+            preview.ApplyRead(tab.Content);
+
+        ContentVersion++;
+    }
+
+    private void CancelTabRead(DocumentTab tab)
+    {
         for (var i = _tabReads.Count - 1; i >= 0; i--)
         {
             if (!ReferenceEquals(_tabReads[i].Tab, tab))
@@ -477,11 +544,6 @@ public sealed class ReadingSession : IDisposable
             _tabReads.RemoveAt(i);
             _pendingDirty = true;
         }
-
-        if (Preview is { } preview && ReferenceEquals(preview.SourceTab, tab) && tab.Content is not null)
-            preview.ApplyRead(tab.Content);
-
-        ContentVersion++;
     }
 
     private void BumpContentVersion() => ContentVersion++;
