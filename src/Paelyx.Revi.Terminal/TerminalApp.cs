@@ -17,8 +17,7 @@ public static class TerminalApp
                 var key = Console.ReadKey(intercept: true);
                 if (key is { Key: ConsoleKey.Q, Modifiers: ConsoleModifiers.Control })
                     return;
-                if (key.Modifiers == 0)
-                    changed |= window.Handle(key.Key);
+                changed |= window.Handle(key);
             }
 
             changed |= session.UpdateReads();

@@ -1,0 +1,138 @@
+using System.Text;
+using Paelyx.Revi.Application;
+using Paelyx.Revi.FileSystem;
+using Xunit;
+
+namespace Paelyx.Revi.IntegrationTests;
+
+public sealed class ReadingSessionIntegrationTests
+{
+    [Fact]
+    public async Task BrowseNestedDirectoriesAndPreviewFiles_KeepsDiskUnchangedAndHandlesDisappearedPaths()
+    {
+        using var fixture = new Fixture()
+            .WithDirectory("src")
+            .WithDirectory("src/Core")
+            .WithDirectory("empty")
+            .WithFile("README.md", "readme content")
+            .WithFile("src/Program.cs", "Console.WriteLine(1);")
+            .WithFile("src/Core/A.cs", "class A {}")
+            .WithFile("src/vanishing.cs", "temporary");
+
+        var readmeBytes = await File.ReadAllBytesAsync(fixture.PathOf("README.md"));
+        var coreBytes = await File.ReadAllBytesAsync(fixture.PathOf("src/Core/A.cs"));
+
+        using var session = new ReadingSession(fixture.Root, new ProjectReader());
+        await WaitForPendingReadsAsync(session);
+
+        Assert.Equal("README.md", session.Selected?.Name);
+        Assert.Equal(["readme content"], session.ActiveTab?.Content?.Lines);
+
+        // Move up to src and expand it
+        while (session.Selected?.Name != "src")
+            Assert.True(session.MoveSelection(-1));
+        Assert.True(session.ExpandOrEnterSelected());
+        await WaitForPendingReadsAsync(session);
+
+        // Expand Core
+        Assert.True(session.ExpandOrEnterSelected()); // enters Core
+        Assert.Equal("Core", session.Selected?.Name);
+        Assert.True(session.ExpandOrEnterSelected());
+        await WaitForPendingReadsAsync(session);
+
+        // Preview src/Core/A.cs with Space
+        Assert.True(session.ExpandOrEnterSelected()); // enters A.cs
+        Assert.Equal("A.cs", session.Selected?.Name);
+        Assert.True(session.PreviewSelected());
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(Path.Combine("src", "Core", "A.cs"), session.Preview?.RelativePath);
+        Assert.Equal(["class A {}"], session.Preview?.Content?.Lines);
+
+        // Delete vanishing.cs on disk before previewing it -> typed NotFound error
+        File.Delete(fixture.PathOf("src/vanishing.cs"));
+        while (session.Selected?.Name != "vanishing.cs")
+            Assert.True(session.MoveSelection(1));
+        Assert.True(session.PreviewSelected());
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(ReadError.NotFound, session.Preview?.Content?.Error);
+
+        // Replace empty directory with a file on disk before expanding it -> fails and collapses
+        Directory.Delete(fixture.PathOf("empty"));
+        await File.WriteAllTextAsync(fixture.PathOf("empty"), "now a file", new UTF8Encoding(false));
+        while (session.Selected?.Name != "empty")
+            Assert.True(session.MoveSelection(-1));
+        Assert.True(session.ExpandOrEnterSelected());
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(TreeNodeState.Collapsed, session.SelectedNode!.State);
+        Assert.Equal(ReadError.ReadFailed, session.SelectedNode.Error);
+
+        // Verify untouched files on disk remain byte-for-byte identical
+        Assert.Equal(readmeBytes, await File.ReadAllBytesAsync(fixture.PathOf("README.md")));
+        Assert.Equal(coreBytes, await File.ReadAllBytesAsync(fixture.PathOf("src/Core/A.cs")));
+    }
+
+    private static async Task WaitForPendingReadsAsync(ReadingSession session)
+    {
+        for (var i = 0; i < 10; i++)
+        {
+            if (session.PendingRead is { } pending)
+                await pending.WaitAsync(TimeSpan.FromSeconds(5));
+            session.UpdateReads();
+            if (session.PendingRead is null)
+                return;
+        }
+
+        Assert.Null(session.PendingRead);
+    }
+
+    private sealed class Fixture : IDisposable
+    {
+        private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory();
+
+        public string Root => _root.FullName;
+        public string PathOf(string relative) => Path.Combine(Root, relative);
+
+        public Fixture WithDirectory(string relative)
+        {
+            Directory.CreateDirectory(PathOf(relative));
+            return this;
+        }
+
+        public Fixture WithFile(string relative, string content)
+        {
+            var path = PathOf(relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, content, new UTF8Encoding(false));
+            return this;
+        }
+
+        public void Dispose() => DeleteDirectoryWithoutFollowingReparsePoints(_root);
+
+        private static void DeleteDirectoryWithoutFollowingReparsePoints(DirectoryInfo directory)
+        {
+            if (!directory.Exists)
+                return;
+
+            foreach (var item in directory.EnumerateFileSystemInfos())
+            {
+                if (item.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                {
+                    if (item is DirectoryInfo dirLink)
+                        dirLink.Delete(recursive: false);
+                    else
+                        item.Delete();
+                }
+                else if (item is DirectoryInfo subDirectory)
+                {
+                    DeleteDirectoryWithoutFollowingReparsePoints(subDirectory);
+                }
+                else
+                {
+                    item.Delete();
+                }
+            }
+
+            directory.Delete(recursive: false);
+        }
+    }
+}

@@ -1,7 +1,7 @@
 # Revi
 
 Revi is a read-only terminal code reader for Windows and WezTerm.
-Browse files on the left and read the selected file on the right.
+Browse the file tree on the left and read files on the right.
 
 ## Getting started
 
@@ -16,14 +16,22 @@ dotnet test Paelyx.Revi.slnx -c Release
 ```
 
 With no argument Revi opens the current directory.
-It selects `README.md` when present, otherwise the first file by name.
-Only the top level is shown. Pass a subdirectory or a file to open it directly.
+It selects `README.md` when present, otherwise the first file by name, opens it in a tab and keeps focus in the tree.
+Pass a subdirectory or a file to open it directly.
 
 | Key | Action |
 | --- | --- |
-| ↑ / ↓ | Preview the previous or next file |
-| ← / → | Scroll long lines horizontally |
-| PgUp / PgDn | Scroll the preview by one page |
+| Alt+1 | Focus the file tree without changing the active document or position |
+| ↑ / ↓ | Move between visible files and directories in the tree, or scroll by line in the document |
+| Ctrl+↑ / Ctrl+↓ | Jump between expanded directories in the tree, stepping onto the adjacent collapsed folder at the edge |
+| → | Expand a directory, or move to its first child; pan right in the document |
+| ← | Collapse an expanded directory, or move to its parent; pan left in the document |
+| Space | Show a single temporary preview for the selected file while staying in the tree |
+| Enter | Toggle expand or collapse on a directory; on a file, dismiss any preview, open or activate its tab and focus the document |
+| Ctrl+Alt+← / Ctrl+Alt+→ | Switch to the previous or next open tab |
+| Alt+X | Close the active tab |
+| Esc | Dismiss any preview in the tree and return focus to the active document |
+| PgUp / PgDn | Page through the file tree when focused there, or scroll the document by one page |
 | Ctrl+Q | Return to the shell |
 
 Previews support UTF-8 and BOM-marked Unicode text up to 2 MiB.

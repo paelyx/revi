@@ -9,12 +9,16 @@ public sealed class ReadingSessionTests
     [InlineData(null, "readme.MD")]
     [InlineData("A.cs", "A.cs")]
     [InlineData("a.cs", "A.cs")]
-    public void Start_SelectsRequestedFileOrReadme(string? requested, string expected)
+    public void Start_SelectsRequestedFileOrReadmeOpensTabAndKeepsTreeFocus(string? requested, string expected)
     {
         var data = new Builder().WithDirectory("src").WithFiles("A.cs", "readme.MD").WithRequestedFile(requested);
         using var session = Prepare(data);
 
         Assert.Equal(expected, session.Selected?.Name);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Single(session.Tabs);
+        Assert.Equal(expected, session.ActiveTab?.Name);
+        Assert.Equal([data.PathOf(expected)], data.FileReads.Select(read => read.Path));
     }
 
     [Theory]
@@ -26,6 +30,7 @@ public sealed class ReadingSessionTests
         using var session = Prepare(data);
 
         Assert.Equal(expected, session.Selected?.Name);
+        Assert.Equal(expected, session.ActiveTab?.Name);
     }
 
     [Fact]
@@ -35,113 +40,1069 @@ public sealed class ReadingSessionTests
         using var session = Prepare(data);
 
         Assert.Equal("A.cs", session.Selected?.Name);
+        Assert.Equal("A.cs", session.ActiveTab?.Name);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
     }
 
     [Fact]
-    public void Start_WithoutFiles_SkipsPreview()
+    public void Start_WithOnlyDirectories_SelectsFirstDirectoryWithoutOpeningTab()
+    {
+        var data = new Builder().WithDirectory("alpha").WithDirectory("beta");
+        using var session = Prepare(data);
+
+        Assert.Equal("alpha", session.Selected?.Name);
+        Assert.True(session.Selected?.IsDirectory);
+        Assert.Empty(session.Tabs);
+        Assert.Null(session.ActiveTab);
+        Assert.Empty(data.FileReads);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+    }
+
+    [Fact]
+    public void Start_EmptyDirectory_LeavesSelectionAndReadingAreaEmpty()
+    {
+        var data = new Builder();
+        using var session = Prepare(data);
+
+        Assert.Equal(-1, session.SelectedIndex);
+        Assert.Null(session.Selected);
+        Assert.Empty(session.Tabs);
+        Assert.Null(session.ActiveTab);
+        Assert.Null(session.Preview);
+        Assert.Empty(data.FileReads);
+    }
+
+    [Fact]
+    public void Start_MissingRequestedFile_SetsNotFoundDirectoryError()
+    {
+        var data = new Builder().WithFiles("A.cs").WithRequestedFile("missing.cs");
+        using var session = Prepare(data);
+
+        Assert.Equal(ReadError.NotFound, session.DirectoryError);
+        Assert.Null(session.Selected);
+        Assert.Empty(session.Tabs);
+    }
+
+    [Theory]
+    [InlineData(1, "A.cs")]
+    [InlineData(-1, "README.md")]
+    public void Start_RequestedFileMissingFromNonEmptyListing_RecoversNavigationAndClearsErrorOnFirstMove(int direction, string expected)
+    {
+        var data = new Builder().WithFiles("A.cs", "README.md").WithRequestedFile("B.cs");
+        using var session = Prepare(data);
+
+        Assert.Equal(ReadError.NotFound, session.DirectoryError);
+        Assert.Equal(-1, session.SelectedIndex);
+        var contentVersionBefore = session.ContentVersion;
+
+        Assert.True(session.MoveSelection(direction));
+        Assert.Null(session.DirectoryError);
+        Assert.Equal(expected, session.Selected?.Name);
+        Assert.True(session.ContentVersion > contentVersionBefore);
+
+        Assert.True(session.OpenSelected());
+        data.CompleteFileRead(0, ["recovered"]);
+        session.UpdateReads();
+        Assert.Equal(["recovered"], session.DisplayedContent?.Lines);
+        Assert.Null(session.DirectoryError);
+    }
+
+    [Fact]
+    public void TreeNavigation_ExampleTree_JumpsSymmetricallyAcrossExpandedBranchesWithoutReadingFiles()
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithDirectory("tests")
+            .WithChildren("src", children => children.WithDirectory("Core").WithDirectory("Ui").WithFiles("Program.cs"))
+            .WithChildren("src/Core", children => children.WithFiles("A.cs"))
+            .WithChildren("tests", children => children.WithFiles("B.cs"));
+
+        using var session = Prepare(data);
+        Assert.Equal("src", session.Selected?.Name);
+
+        // Expand src -> Core -> tests
+        Assert.True(session.ExpandOrEnterSelected());
+        session.UpdateReads();
+        Assert.True(session.ExpandOrEnterSelected()); // enters first child: Core
+        Assert.Equal("Core", session.Selected?.Name);
+        Assert.True(session.ExpandOrEnterSelected());
+        session.UpdateReads();
+
+        // Move to tests and expand it
+        MoveTo(session, "tests", 1);
+        Assert.True(session.ExpandOrEnterSelected());
+        session.UpdateReads();
+
+        // Move back up to Program.cs
+        Assert.True(session.MoveSelection(-1));
+        Assert.Equal("Program.cs", session.Selected?.Name);
+
+        var versionBefore = session.ContentVersion;
+
+        // From Program.cs: Ctrl+Up -> Core -> src -> stays on src
+        Assert.True(session.MoveExpandedDirectory(-1));
+        Assert.Equal("Core", session.Selected?.Name);
+        Assert.True(session.MoveExpandedDirectory(-1));
+        Assert.Equal("src", session.Selected?.Name);
+        Assert.False(session.MoveExpandedDirectory(-1));
+        Assert.Equal("src", session.Selected?.Name);
+
+        // From Core: Ctrl+Down -> tests -> stays on tests
+        Assert.True(session.MoveExpandedDirectory(1));
+        Assert.Equal("Core", session.Selected?.Name);
+        Assert.True(session.MoveExpandedDirectory(1));
+        Assert.Equal("tests", session.Selected?.Name);
+        Assert.False(session.MoveExpandedDirectory(1));
+        Assert.Equal("tests", session.Selected?.Name);
+
+        // From Program.cs: Ctrl+Down -> tests
+        Assert.True(session.MoveSelection(-1));
+        Assert.Equal("Program.cs", session.Selected?.Name);
+        Assert.True(session.MoveExpandedDirectory(1));
+        Assert.Equal("tests", session.Selected?.Name);
+
+        // From B.cs: Ctrl+Down -> no wrap, Ctrl+Up -> tests
+        Assert.True(session.MoveSelection(1));
+        Assert.Equal("B.cs", session.Selected?.Name);
+        Assert.False(session.MoveExpandedDirectory(1));
+        Assert.True(session.MoveExpandedDirectory(-1));
+        Assert.Equal("tests", session.Selected?.Name);
+
+        Assert.Empty(data.FileReads);
+        Assert.Equal(versionBefore, session.ContentVersion);
+    }
+
+    [Fact]
+    public void TreeNavigation_WithoutExpandedBranches_CtrlArrowsLeaveSelectionUnchanged()
+    {
+        var data = new Builder().WithDirectory("src").WithFiles("A.cs", "B.cs");
+        using var session = Prepare(data);
+        Assert.Equal("A.cs", session.Selected?.Name);
+
+        Assert.False(session.MoveExpandedDirectory(-1));
+        Assert.False(session.MoveExpandedDirectory(1));
+        Assert.Equal("A.cs", session.Selected?.Name);
+    }
+
+    [Fact]
+    public void TreeNavigation_CtrlArrowsAtExpandedEdges_StepOnceOntoAdjacentCollapsedDirectoryAndStop()
+    {
+        var data = new Builder()
+            .WithDirectory("alpha")
+            .WithDirectory("beta")
+            .WithDirectory("src")
+            .WithDirectory("tests")
+            .WithDirectory("zzz")
+            .WithChildren("src", children => children.WithDirectory("Core").WithDirectory("Ui").WithFiles("Program.cs"))
+            .WithChildren("src/Core", children => children.WithFiles("A.cs"));
+
+        using var session = Prepare(data);
+        // Move to src and expand src and src/Core (leaving alpha, beta above and Ui, tests, zzz below collapsed)
+        MoveTo(session, "src", 1);
+        Assert.True(session.ExpandOrEnterSelected());
+        session.UpdateReads();
+        Assert.True(session.ExpandOrEnterSelected()); // Core
+        Assert.True(session.ExpandOrEnterSelected());
+        session.UpdateReads();
+
+        // Ctrl+Down from Core (last expanded) -> steps once onto Ui (first collapsed dir after last expanded), then stops
+        Assert.True(session.MoveExpandedDirectory(1));
+        Assert.Equal("Ui", session.Selected?.Name);
+        Assert.False(session.MoveExpandedDirectory(1));
+        Assert.Equal("Ui", session.Selected?.Name);
+
+        // Ctrl+Up from Ui -> Core -> src -> steps once onto beta (nearest collapsed dir before first expanded), then stops
+        Assert.True(session.MoveExpandedDirectory(-1));
+        Assert.Equal("Core", session.Selected?.Name);
+        Assert.True(session.MoveExpandedDirectory(-1));
+        Assert.Equal("src", session.Selected?.Name);
+        Assert.True(session.MoveExpandedDirectory(-1));
+        Assert.Equal("beta", session.Selected?.Name);
+        Assert.False(session.MoveExpandedDirectory(-1));
+        Assert.Equal("beta", session.Selected?.Name);
+
+        // Ctrl+Down from beta returns to src
+        Assert.True(session.MoveExpandedDirectory(1));
+        Assert.Equal("src", session.Selected?.Name);
+    }
+
+    [Fact]
+    public void TreeNavigation_MoveSelectionBy_PagesTreeAndClampsAtBoundsWithoutTouchingContent()
+    {
+        var data = new Builder().WithFiles("1.cs", "2.cs", "3.cs", "4.cs", "5.cs");
+        using var session = Prepare(data);
+        var contentVersion = session.ContentVersion;
+
+        Assert.True(session.MoveSelectionBy(3));
+        Assert.Equal("4.cs", session.Selected?.Name);
+        Assert.True(session.MoveSelectionBy(3));
+        Assert.Equal("5.cs", session.Selected?.Name);
+        Assert.False(session.MoveSelectionBy(3));
+
+        Assert.True(session.MoveSelectionBy(-3));
+        Assert.Equal("2.cs", session.Selected?.Name);
+        Assert.True(session.MoveSelectionBy(-3));
+        Assert.Equal("1.cs", session.Selected?.Name);
+        Assert.False(session.MoveSelectionBy(-3));
+        Assert.Equal(contentVersion, session.ContentVersion);
+    }
+
+    [Fact]
+    public void TreeNavigation_EmptyAndLoadingBranchesAreIndexed_ErrorCollapsesAndRetries()
+    {
+        var data = new Builder()
+            .WithDirectory("empty")
+            .WithDirectory("flaky")
+            .WithDirectory("slow")
+            .WithFiles("root.cs")
+            .WithChildren("empty", _ => { })
+            .WithDirectoryError("flaky", ReadError.AccessDenied)
+            .WithPendingDirectory("slow");
+
+        using var session = Prepare(data);
+        // Move to empty (index 0) and expand
+        MoveTo(session, "empty", -1);
+
+        Assert.True(session.ExpandOrEnterSelected());
+        session.UpdateReads();
+        Assert.True(session.SelectedNode!.IsExpanded);
+        Assert.True(session.SelectedNode.IsEmpty);
+        Assert.False(session.ExpandOrEnterSelected()); // no children to enter
+
+        // Move to flaky and expand -> error collapses and removes from expanded index
+        Assert.True(session.MoveSelection(1));
+        Assert.Equal("flaky", session.Selected?.Name);
+        Assert.True(session.ExpandOrEnterSelected());
+        Assert.Equal(TreeNodeState.Loading, session.SelectedNode.State);
+        session.UpdateReads();
+        Assert.Equal(TreeNodeState.Collapsed, session.SelectedNode.State);
+        Assert.Equal(ReadError.AccessDenied, session.SelectedNode.Error);
+
+        // Move to slow and expand -> stays Loading and indexed as expanded
+        Assert.True(session.MoveSelection(1));
+        Assert.Equal("slow", session.Selected?.Name);
+        Assert.True(session.ExpandOrEnterSelected());
+        Assert.Equal(TreeNodeState.Loading, session.SelectedNode.State);
+        Assert.False(session.ExpandOrEnterSelected()); // already loading
+
+        // From root.cs: Ctrl+Up jumps to slow (loading), then empty (empty expanded), skipping failed flaky
+        Assert.True(session.MoveSelection(1));
+        Assert.Equal("root.cs", session.Selected?.Name);
+        Assert.True(session.MoveExpandedDirectory(-1));
+        Assert.Equal("slow", session.Selected?.Name);
+        Assert.True(session.MoveExpandedDirectory(-1));
+        Assert.Equal("empty", session.Selected?.Name);
+
+        // Retry flaky after clearing the failure
+        data.WithChildren("flaky", children => children.WithFiles("ok.cs"));
+        Assert.True(session.MoveSelection(1));
+        Assert.Equal("flaky", session.Selected?.Name);
+        Assert.True(session.ExpandOrEnterSelected());
+        session.UpdateReads();
+        Assert.Equal(TreeNodeState.Expanded, session.SelectedNode.State);
+        Assert.Null(session.SelectedNode.Error);
+        Assert.Equal(["empty", "flaky", "ok.cs", "slow", "root.cs"], session.TreeRows.Select(row => row.Entry.Name));
+    }
+
+    [Fact]
+    public void TreeNavigation_DirectoryReplacedByFile_FailsAndCollapsesInsteadOfInsertingParentEntries()
+    {
+        var data = new Builder()
+            .WithDirectory("becameFile")
+            .WithFiles("root.cs")
+            .WithDirectoryReplacedByFile("becameFile");
+
+        using var session = Prepare(data);
+        session.MoveSelection(-1);
+        Assert.Equal("becameFile", session.Selected?.Name);
+
+        Assert.True(session.ExpandOrEnterSelected());
+        session.UpdateReads();
+
+        Assert.Equal(TreeNodeState.Collapsed, session.SelectedNode!.State);
+        Assert.Equal(ReadError.ReadFailed, session.SelectedNode.Error);
+        Assert.Equal(["becameFile", "root.cs"], session.TreeRows.Select(row => row.Entry.Name));
+    }
+
+    [Fact]
+    public void TreeNavigation_LeftArrowCollapsesExpandedOrMovesToParent_AndPreservesSelectionWhenChildrenArriveAbove()
+    {
+        var data = new Builder()
+            .WithDirectory("top")
+            .WithDirectory("nested")
+            .WithFiles("after.cs")
+            .WithPendingDirectory("top")
+            .WithChildren("nested", children => children.WithFiles("inner.cs"));
+
+        using var session = Prepare(data);
+        // Move to top and start loading it
+        MoveTo(session, "top", -1);
+        Assert.True(session.ExpandOrEnterSelected());
+
+        // Move to after.cs while top is still loading
+        MoveTo(session, "after.cs", 1);
+        var selectedNode = session.SelectedNode!;
+        Assert.Equal(2, session.SelectedIndex);
+
+        // Complete top with two children -> after.cs stays selected at shifted index
+        data.CompletePendingDirectory("top", children => children.WithFiles("a.cs", "b.cs"));
+        session.UpdateReads();
+        Assert.Same(selectedNode, session.SelectedNode);
+        Assert.Equal(4, session.SelectedIndex);
+
+        // Top-level file Left is a no-op
+        Assert.False(session.CollapseOrMoveToParent());
+
+        // Move into top/b.cs -> Left moves to parent top -> Left collapses top
+        MoveTo(session, "b.cs", -1);
+        Assert.True(session.CollapseOrMoveToParent());
+        Assert.Equal("top", session.Selected?.Name);
+        Assert.True(session.CollapseOrMoveToParent());
+        Assert.Equal(TreeNodeState.Collapsed, session.SelectedNode!.State);
+        Assert.Equal(["top", "nested", "after.cs"], session.TreeRows.Select(row => row.Entry.Name));
+        Assert.False(session.MoveExpandedDirectory(1));
+    }
+
+    [Fact]
+    public void PreviewAndTabs_ModifiedTabStateSurvivesPreviewsAndSpaceOnOpenTabUsesBufferWithoutDiskRead()
+    {
+        var data = new Builder().WithFiles("A.cs", "B.cs", "C.cs", "D.cs");
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, ["a1", "a2", "a3", "a4", "a5"]);
+        session.UpdateReads();
+
+        // Open B.cs then re-activate A.cs
+        session.MoveSelection(1);
+        Assert.True(session.OpenSelected());
+        data.CompleteFileRead(1, ["b1"]);
+        session.UpdateReads();
+
+        Assert.True(session.FocusTree());
+        session.MoveSelection(-1);
+        Assert.True(session.OpenSelected());
+        Assert.Equal(["A.cs", "B.cs"], session.Tabs.Select(tab => tab.Name));
+
+        var tabA = session.ActiveTab!;
+        Assert.Equal("A.cs", tabA.Name);
+        tabA.ApplyRead(new FilePreview(["edited1", "edited2", "edited3", "edited4", "edited5"]));
+        tabA.IsModified = true;
+        var caret = new TextPosition(3, 5);
+        var selection = new TextSelection(new TextPosition(2, 1), caret);
+        tabA.Caret = caret;
+        tabA.Selection = selection;
+        tabA.Scroll(2, 2);
+        tabA.ScrollHorizontally(8);
+        Assert.Equal((2, 8), (tabA.FirstLine, tabA.FirstColumn));
+
+        // Return to tree, preview C.cs and D.cs with Space
+        Assert.True(session.FocusTree());
+        session.MoveSelection(1); // B.cs
+        session.MoveSelection(1); // C.cs
+        Assert.True(session.PreviewSelected());
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        data.CompleteFileRead(2, ["c1", "c2", "c3", "c4"]);
+        session.UpdateReads();
+        Assert.Equal("C.cs", session.Preview?.RelativePath);
+        Assert.True(session.Scroll(1, 2));
+        Assert.Equal(1, session.Preview?.FirstLine);
+        Assert.Equal((2, 8), (tabA.FirstLine, tabA.FirstColumn));
+
+        session.MoveSelection(1); // D.cs
+        Assert.True(session.PreviewSelected());
+        data.CompleteFileRead(3, ["d1"]);
+        session.UpdateReads();
+        Assert.Equal("D.cs", session.Preview?.RelativePath);
+        Assert.Equal(["A.cs", "B.cs"], session.Tabs.Select(tab => tab.Name));
+        Assert.Same(tabA, session.ActiveTab);
+        Assert.True(tabA.IsModified);
+
+        // Esc returns focus to A.cs with all modified buffer & cursor state intact
+        Assert.True(session.EscapeTree());
+        Assert.Null(session.Preview);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.Same(tabA, session.ActiveTab);
+        Assert.True(tabA.IsModified);
+        Assert.Equal(["edited1", "edited2", "edited3", "edited4", "edited5"], tabA.Content!.Lines);
+        Assert.Equal(caret, tabA.Caret);
+        Assert.Equal(selection, tabA.Selection);
+        Assert.Equal((2, 8), (tabA.FirstLine, tabA.FirstColumn));
+
+        // Space on open A.cs uses in-memory modified buffer with zero new disk reads and independent scroll
+        Assert.True(session.FocusTree());
+        MoveTo(session, "A.cs", -1);
+        var readsBefore = data.FileReads.Count;
+        Assert.True(session.PreviewSelected());
+        Assert.Equal(readsBefore, data.FileReads.Count);
+        Assert.Equal(["edited1", "edited2", "edited3", "edited4", "edited5"], session.Preview!.Content!.Lines);
+        Assert.Equal((0, 0), (session.Preview.FirstLine, session.Preview.FirstColumn));
+        Assert.Equal((2, 8), (tabA.FirstLine, tabA.FirstColumn));
+    }
+
+    [Fact]
+    public void NavigationAndOpenFlow_MatchesModeASpecification()
+    {
+        var data = new Builder().WithFiles("A.cs", "B.cs", "C.cs");
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, ["A content"]);
+        session.UpdateReads();
+
+        // Enter A to focus document, then Alt+1 to tree and move rapidly
+        Assert.True(session.OpenSelected());
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.True(session.FocusTree());
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+
+        var readsAfterStart = data.FileReads.Count;
+        Assert.True(session.MoveSelection(1));
+        Assert.True(session.MoveSelection(1));
+        Assert.True(session.MoveSelection(-1));
+        Assert.Equal(readsAfterStart, data.FileReads.Count);
+        Assert.Equal("A content", session.DisplayedContent!.Lines[0]);
+
+        // Space on B, move to C -> B stays visible until Esc returns A
+        Assert.True(session.PreviewSelected());
+        data.CompleteFileRead(1, ["B content"]);
+        session.UpdateReads();
+        Assert.True(session.MoveSelection(1));
+        Assert.Equal("C.cs", session.Selected?.Name);
+        Assert.Equal("B.cs", session.Preview?.RelativePath);
+        Assert.Equal(["B content"], session.DisplayedContent!.Lines);
+
+        Assert.True(session.EscapeTree());
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.Null(session.Preview);
+        Assert.Equal(["A content"], session.DisplayedContent!.Lines);
+
+        // Repeat: Alt+1, Space on B, select C, Enter -> opens C with Document focus, tabs are only A and C
+        Assert.True(session.FocusTree());
+        session.MoveSelection(-1); // B.cs
+        Assert.True(session.PreviewSelected());
+        data.CompleteFileRead(2, ["B content 2"]);
+        session.UpdateReads();
+        session.MoveSelection(1); // C.cs
+        Assert.True(session.OpenSelected());
+        data.CompleteFileRead(3, ["C content"]);
+        session.UpdateReads();
+
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.Null(session.Preview);
+        Assert.Equal(["A.cs", "C.cs"], session.Tabs.Select(tab => tab.Name));
+        Assert.Equal("C.cs", session.ActiveTab?.Name);
+
+        // Enter without Space and repeated Enter without duplicate or reordering
+        Assert.True(session.FocusTree());
+        session.MoveSelection(-1); // B.cs
+        session.MoveSelection(-1); // A.cs
+        Assert.True(session.OpenSelected());
+        Assert.Equal(["A.cs", "C.cs"], session.Tabs.Select(tab => tab.Name));
+        Assert.Equal("A.cs", session.ActiveTab?.Name);
+    }
+
+    [Fact]
+    public void OpenSelected_SameNameInDifferentDirectoriesAndCaseDifferences_CreatesDistinctTabs()
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithDirectory("tests")
+            .WithFiles("Foo.cs", "foo.cs")
+            .WithChildren("src", children => children.WithFiles("A.cs"))
+            .WithChildren("tests", children => children.WithFiles("A.cs"))
+            .WithRequestedFile("Foo.cs");
+
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, ["upper"]);
+        session.UpdateReads();
+
+        // Open foo.cs (same dir, different case)
+        MoveTo(session, "foo.cs", 1);
+        Assert.True(session.OpenSelected());
+        data.CompleteFileRead(1, ["lower"]);
+        session.UpdateReads();
+
+        // Expand src and open src/A.cs
+        Assert.True(session.FocusTree());
+        MoveTo(session, "src", -1);
+        session.ExpandOrEnterSelected();
+        session.UpdateReads();
+        session.ExpandOrEnterSelected(); // src/A.cs
+        Assert.True(session.OpenSelected());
+        data.CompleteFileRead(2, ["src A"]);
+        session.UpdateReads();
+
+        // Expand tests and open tests/A.cs
+        Assert.True(session.FocusTree());
+        MoveTo(session, "tests", 1);
+        session.ExpandOrEnterSelected();
+        session.UpdateReads();
+        session.ExpandOrEnterSelected(); // tests/A.cs
+        Assert.True(session.OpenSelected());
+        data.CompleteFileRead(3, ["tests A"]);
+        session.UpdateReads();
+
+        Assert.Equal(4, session.Tabs.Count);
+        Assert.Equal(
+            [data.PathOf("Foo.cs"), data.PathOf("foo.cs"), data.PathOf("src/A.cs"), data.PathOf("tests/A.cs")],
+            session.Tabs.Select(tab => tab.Path));
+    }
+
+    [Fact]
+    public void EnterOnDirectory_TogglesExpandAndCollapseWhileKeepingTreeFocusAndPreview()
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithDirectory("empty")
+            .WithFiles("A.cs")
+            .WithChildren("src", children => children.WithFiles("Program.cs"))
+            .WithChildren("empty", _ => { });
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, ["A"]);
+        session.UpdateReads();
+
+        // Preview A.cs, then select src
+        Assert.True(session.PreviewSelected());
+        MoveTo(session, "src", -1);
+
+        // Space on directory is still a no-op
+        Assert.False(session.PreviewSelected());
+
+        // Enter on collapsed directory expands it like Right arrow, keeping Tree focus and preview intact
+        Assert.True(session.OpenSelected());
+        session.UpdateReads();
+        Assert.Equal(TreeNodeState.Expanded, session.SelectedNode!.State);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Equal("A.cs", session.Preview?.RelativePath);
+        Assert.Contains(session.TreeRows, row => row.Entry.Name == "Program.cs");
+
+        // Second Enter on expanded directory collapses it like Left arrow, keeping Tree focus and preview intact
+        Assert.True(session.OpenSelected());
+        Assert.Equal(TreeNodeState.Collapsed, session.SelectedNode.State);
+        Assert.Equal("src", session.Selected?.Name);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Equal("A.cs", session.Preview?.RelativePath);
+        Assert.DoesNotContain(session.TreeRows, row => row.Entry.Name == "Program.cs");
+
+        // Enter on empty expanded directory also collapses it
+        MoveTo(session, "empty", 1);
+        Assert.True(session.OpenSelected());
+        session.UpdateReads();
+        Assert.True(session.SelectedNode.IsEmpty);
+        Assert.True(session.OpenSelected());
+        Assert.Equal(TreeNodeState.Collapsed, session.SelectedNode.State);
+    }
+
+    [Fact]
+    public void SpaceAndEscWithoutDocument_LeaveFocusInTree()
     {
         var data = new Builder().WithDirectory("src");
         using var session = Prepare(data);
 
-        Assert.Null(session.Selected);
-        Assert.Empty(data.Reads);
+        Assert.False(session.PreviewSelected());
+        Assert.False(session.EscapeTree());
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Empty(session.Tabs);
     }
 
     [Fact]
-    public void PendingRead_FollowsOnlyTheCurrentRequestUntilItsResultIsApplied()
-    {
-        var data = new Builder().WithFiles("A.cs", "B.cs");
-        using var session = Prepare(data);
-        Assert.Same(data.Reads[0].Source.Task, session.PendingRead);
-
-        session.MoveFile(1);
-        session.UpdateReads();
-        data.Reads[0].Source.SetResult(new([], ReadError.NotFound));
-        session.UpdateReads();
-
-        Assert.Same(data.Reads[1].Source.Task, session.PendingRead);
-        data.Reads[1].Source.SetResult(new(["current"]));
-        session.UpdateReads();
-        Assert.Null(session.PendingRead);
-    }
-
-    [Fact]
-    public void MoveFile_MultipleMovesBeforeNextUpdate_SkipsIntermediateFiles()
+    public void PreviewSelected_MoveBeforeCompletion_AppliesCompletedPreviewWhileSelectionMoved()
     {
         var data = new Builder().WithFiles("A.cs", "B.cs", "C.cs");
         using var session = Prepare(data);
-
-        session.MoveFile(1);
-        session.MoveFile(1);
+        data.CompleteFileRead(0, ["A"]);
         session.UpdateReads();
 
-        Assert.Equal(["A.cs", "C.cs"], data.Reads.Select(read => read.Path));
+        session.MoveSelection(1); // B.cs
+        Assert.True(session.PreviewSelected());
+        session.MoveSelection(1); // C.cs
+
+        data.CompleteFileRead(1, ["B ready"]);
+        session.UpdateReads();
+
+        Assert.Equal("C.cs", session.Selected?.Name);
+        Assert.Equal("B.cs", session.Preview?.RelativePath);
+        Assert.Equal(["B ready"], session.Preview?.Content?.Lines);
     }
 
     [Theory]
     [InlineData(null)]
     [InlineData(ReadError.AccessDenied)]
-    public void MoveFile_BackToFirstFile_IgnoresLateTextAndErrors(ReadError? lateError)
+    public void PreviewSelected_SpaceB_SpaceC_SpaceB_IgnoresLateTextAndErrors(ReadError? lateError)
     {
-        var data = new Builder().WithFiles("A.cs", "B.cs");
+        var data = new Builder().WithFiles("A.cs", "B.cs", "C.cs");
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, ["A"]);
+        session.UpdateReads();
+
+        session.MoveSelection(1); // B
+        session.PreviewSelected(); // read 1
+        session.MoveSelection(1); // C
+        session.PreviewSelected(); // read 2
+        session.MoveSelection(-1); // B
+        session.PreviewSelected(); // read 3
+
+        var expected = new FilePreview(["current B"]);
+        data.FileReads[3].Source.SetResult(expected);
+        session.UpdateReads();
+        data.FileReads[2].Source.SetResult(new(["stale C"], lateError));
+        data.FileReads[1].Source.SetResult(new(["stale B"], lateError));
+        session.UpdateReads();
+
+        Assert.True(data.FileReads[1].Token.IsCancellationRequested);
+        Assert.True(data.FileReads[2].Token.IsCancellationRequested);
+        Assert.Same(expected, session.Preview?.Content);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(ReadError.ReadFailed)]
+    public void EscapeAndEnterBeforePreviewCompletes_InvalidatePreviewAndIgnoreLateResults(ReadError? lateError)
+    {
+        var data = new Builder().WithFiles("A.cs", "B.cs", "C.cs");
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, ["A"]);
+        session.UpdateReads();
+
+        // Esc before Space(B) finishes
+        session.MoveSelection(1); // B
+        session.PreviewSelected(); // read 1
+        Assert.True(session.EscapeTree());
+        Assert.True(data.FileReads[1].Token.IsCancellationRequested);
+        data.FileReads[1].Source.SetResult(new(["late B"], lateError));
+        session.UpdateReads();
+        Assert.Null(session.Preview);
+        Assert.Equal(["A"], session.ActiveTab?.Content?.Lines);
+
+        // Enter(B) before Space(B) finishes -> separate tab read, stale preview ignored
+        session.FocusTree();
+        session.PreviewSelected(); // read 2
+        Assert.True(session.OpenSelected()); // read 3 (tab B)
+        Assert.True(data.FileReads[2].Token.IsCancellationRequested);
+        var tabResult = new FilePreview(["tab B"]);
+        data.FileReads[3].Source.SetResult(tabResult);
+        session.UpdateReads();
+        data.FileReads[2].Source.SetResult(new(["stale preview B"], lateError));
+        session.UpdateReads();
+
+        Assert.Null(session.Preview);
+        Assert.Same(tabResult, session.ActiveTab?.Content);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(ReadError.AccessDenied)]
+    public void DirectoryReads_CollapseAndReexpandBeforeCompletion_IgnoresStaleListingAndError(ReadError? lateError)
+    {
+        var data = new Builder().WithDirectory("src").WithPendingDirectory("src");
         using var session = Prepare(data);
 
-        session.MoveFile(1);
-        session.UpdateReads();
-        session.MoveFile(-1);
-        session.UpdateReads();
-        var expected = new FilePreview(["current"]);
-        data.Reads[2].Source.SetResult(expected);
-        session.UpdateReads();
-        data.Reads[1].Source.SetResult(new(["other"]));
-        data.Reads[0].Source.SetResult(new(["stale"], lateError));
+        // First expand -> request 0
+        Assert.True(session.ExpandOrEnterSelected());
+        var firstRead = data.DirectoryReads[1];
+
+        // Collapse before completion -> cancels first read
+        Assert.True(session.CollapseOrMoveToParent());
+        Assert.True(firstRead.Token.IsCancellationRequested);
+
+        // Re-expand -> request 1
+        Assert.True(session.ExpandOrEnterSelected());
+        var secondRead = data.DirectoryReads[2];
+
+        // Complete second read cleanly, then complete first read late (data or error)
+        secondRead.Source.SetResult(new DirectoryListing(data.PathOf("src"), [new ProjectEntry("fresh.cs", data.PathOf("src/fresh.cs"), false)]));
         session.UpdateReads();
 
-        Assert.Equal(["A.cs", "B.cs", "A.cs"], data.Reads.Select(read => read.Path));
-        Assert.True(data.Reads[0].Token.IsCancellationRequested);
-        Assert.True(data.Reads[1].Token.IsCancellationRequested);
-        Assert.Same(expected, session.Preview);
+        firstRead.Source.SetResult(lateError is { } error
+            ? new DirectoryListing(data.PathOf("src"), [], Error: error)
+            : new DirectoryListing(data.PathOf("src"), [new ProjectEntry("stale.cs", data.PathOf("src/stale.cs"), false)]));
+        session.UpdateReads();
+
+        Assert.Equal(TreeNodeState.Expanded, session.SelectedNode!.State);
+        Assert.Null(session.SelectedNode.Error);
+        Assert.Equal(["src", "fresh.cs"], session.TreeRows.Select(row => row.Entry.Name));
     }
 
     [Fact]
-    public void Scroll_ClampsLastPageAndResetsPositionOnFileChange()
+    public void DirectoryReads_CollapsingParentCancelsPendingChildReadAndIgnoresLateResult()
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithChildren("src", children => children.WithDirectory("Core"))
+            .WithPendingDirectory("src/Core");
+
+        using var session = Prepare(data);
+        Assert.True(session.ExpandOrEnterSelected());
+        session.UpdateReads();
+        Assert.True(session.ExpandOrEnterSelected()); // enters Core
+        Assert.True(session.ExpandOrEnterSelected()); // starts loading Core
+        var childRead = data.DirectoryReads[^1];
+
+        // Move back to src and collapse it while Core is still loading
+        Assert.True(session.CollapseOrMoveToParent()); // cancels Core loading first
+        Assert.True(session.ExpandOrEnterSelected()); // start loading Core again
+        var childRead2 = data.DirectoryReads[^1];
+        Assert.True(session.MoveSelection(-1)); // src
+        Assert.True(session.CollapseOrMoveToParent()); // collapse src -> cancels Core read
+
+        Assert.True(childRead.Token.IsCancellationRequested);
+        Assert.True(childRead2.Token.IsCancellationRequested);
+        childRead2.Source.SetResult(new DirectoryListing(data.PathOf("src/Core"), [new ProjectEntry("late.cs", data.PathOf("src/Core/late.cs"), false)]));
+        session.UpdateReads();
+
+        Assert.Equal(["src"], session.TreeRows.Select(row => row.Entry.Name));
+        Assert.Null(session.PendingRead);
+    }
+
+    [Fact]
+    public void EscapeTree_WithoutActiveDocument_DismissesPreviewAndStaysInTree()
+    {
+        var data = new Builder()
+            .WithDirectory("src")
+            .WithChildren("src", children => children.WithFiles("A.cs"));
+
+        using var session = Prepare(data);
+        Assert.Null(session.ActiveTab);
+        session.ExpandOrEnterSelected();
+        session.UpdateReads();
+        session.ExpandOrEnterSelected(); // A.cs
+
+        Assert.True(session.PreviewSelected());
+        data.CompleteFileRead(0, ["preview"]);
+        session.UpdateReads();
+        Assert.NotNull(session.Preview);
+
+        Assert.True(session.EscapeTree());
+        Assert.Null(session.Preview);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Null(session.ActiveTab);
+    }
+
+    [Fact]
+    public void SwitchTab_CyclesCircularlyPreservingStateAndTreeSelectionWithoutRereading()
+    {
+        var data = new Builder().WithFiles("A.cs", "B.cs", "C.cs", "D.cs");
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, ["a1", "a2", "a3", "a4"]);
+        session.UpdateReads();
+
+        // With 1 tab, switching does nothing (even with preview open)
+        session.MoveSelection(1); // B.cs
+        session.PreviewSelected();
+        Assert.False(session.SwitchTab(1));
+        Assert.False(session.SwitchTab(-1));
+        Assert.NotNull(session.Preview);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+
+        // Open B.cs and C.cs -> Tabs: [A, B, C]
+        Assert.True(session.OpenSelected()); // B.cs
+        data.CompleteFileRead(2, ["b1", "b2", "b3", "b4"]);
+        session.UpdateReads();
+
+        session.FocusTree();
+        session.MoveSelection(1); // C.cs
+        Assert.True(session.OpenSelected()); // C.cs
+        data.CompleteFileRead(3, ["c1", "c2", "c3", "c4"]);
+        session.UpdateReads();
+
+        // Give each tab distinct buffer/caret/selection/scroll state
+        var tabA = session.Tabs[0];
+        var tabB = session.Tabs[1];
+        var tabC = session.Tabs[2];
+        tabA.ApplyRead(new FilePreview(["a edited 1", "a edited 2", "a edited 3"]));
+        tabA.IsModified = true;
+        tabA.Caret = new TextPosition(2, 4);
+        tabA.Selection = new TextSelection(new TextPosition(1, 0), new TextPosition(2, 4));
+        tabA.Scroll(1, 2);
+        tabA.ScrollHorizontally(8);
+        tabB.Caret = new TextPosition(1, 2);
+        tabB.Scroll(2, 2);
+        tabC.Caret = new TextPosition(3, 1);
+        tabC.Scroll(1, 2);
+
+        // Return to tree, move selection to D.cs, activate A.cs
+        session.FocusTree();
+        session.MoveSelection(1); // D.cs
+        Assert.Equal("D.cs", session.Selected?.Name);
+        var readsBefore = data.FileReads.Count;
+
+        // Forward cycle from C -> A -> B -> C -> A
+        Assert.True(session.SwitchTab(1));
+        Assert.Same(tabA, session.ActiveTab);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.Equal("D.cs", session.Selected?.Name);
+
+        Assert.True(session.SwitchTab(1));
+        Assert.Same(tabB, session.ActiveTab);
+
+        Assert.True(session.SwitchTab(1));
+        Assert.Same(tabC, session.ActiveTab);
+
+        Assert.True(session.SwitchTab(1));
+        Assert.Same(tabA, session.ActiveTab);
+
+        // Reverse cycle A -> C -> B -> A
+        Assert.True(session.SwitchTab(-1));
+        Assert.Same(tabC, session.ActiveTab);
+        Assert.True(session.SwitchTab(-1));
+        Assert.Same(tabB, session.ActiveTab);
+        Assert.True(session.SwitchTab(-1));
+        Assert.Same(tabA, session.ActiveTab);
+
+        // Verify order, buffers, positions and zero extra reads
+        Assert.Equal(["A.cs", "B.cs", "C.cs"], session.Tabs.Select(tab => tab.Name));
+        Assert.Equal(readsBefore, data.FileReads.Count);
+        Assert.True(tabA.IsModified);
+        Assert.Equal(["a edited 1", "a edited 2", "a edited 3"], tabA.Content!.Lines);
+        Assert.Equal(new TextPosition(2, 4), tabA.Caret);
+        Assert.Equal(new TextSelection(new TextPosition(1, 0), new TextPosition(2, 4)), tabA.Selection);
+        Assert.Equal((1, 8), (tabA.FirstLine, tabA.FirstColumn));
+        Assert.Equal((2, 0), (tabB.FirstLine, tabB.FirstColumn));
+        Assert.Equal((1, 0), (tabC.FirstLine, tabC.FirstColumn));
+    }
+
+    [Fact]
+    public void SwitchTab_WithActivePreview_DismissesPreviewAndSkipsPreviewInCycle()
+    {
+        var data = new Builder().WithFiles("A.cs", "B.cs", "C.cs", "D.cs");
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, ["A"]);
+        session.UpdateReads();
+
+        session.MoveSelection(1); // B
+        session.OpenSelected();
+        data.CompleteFileRead(1, ["B"]);
+        session.UpdateReads();
+
+        session.FocusTree();
+        session.MoveSelection(1); // C
+        session.OpenSelected();
+        data.CompleteFileRead(2, ["C"]);
+        session.UpdateReads();
+
+        // Activate B, return to tree, preview D with Space
+        Assert.True(session.SwitchTab(-1));
+        Assert.Equal("B.cs", session.ActiveTab?.Name);
+        session.FocusTree();
+        session.MoveSelection(1); // D
+        Assert.True(session.PreviewSelected());
+        data.CompleteFileRead(3, ["D"]);
+        session.UpdateReads();
+        Assert.Equal("D.cs", session.Preview?.RelativePath);
+
+        // Ctrl+Alt+Right from B while previewing D -> dismisses preview D, shows C with Document focus
+        Assert.True(session.SwitchTab(1));
+        Assert.Null(session.Preview);
+        Assert.Equal("C.cs", session.ActiveTab?.Name);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.Equal(["A.cs", "B.cs", "C.cs"], session.Tabs.Select(tab => tab.Name));
+    }
+
+    [Fact]
+    public void SwitchTab_WithZeroTabs_DoesNothing()
+    {
+        var data = new Builder().WithDirectory("src");
+        using var session = Prepare(data);
+
+        Assert.False(session.SwitchTab(1));
+        Assert.False(session.SwitchTab(-1));
+        Assert.False(session.CloseActiveTab());
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+    }
+
+    [Fact]
+    public void CloseActiveTab_ClosesActiveTabDismissesPreviewSelectsNeighborAndReturnsToTreeWhenEmpty()
+    {
+        var data = new Builder().WithFiles("A.cs", "B.cs", "C.cs", "D.cs");
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, ["A"]);
+        session.UpdateReads();
+
+        session.MoveSelection(1); // B
+        session.OpenSelected();
+        data.CompleteFileRead(1, ["B"]);
+        session.UpdateReads();
+
+        session.FocusTree();
+        session.MoveSelection(1); // C
+        session.OpenSelected();
+        data.CompleteFileRead(2, ["C"]);
+        session.UpdateReads();
+
+        // Activate B, return to tree, select D and preview D
+        Assert.True(session.SwitchTab(-1));
+        Assert.Equal("B.cs", session.ActiveTab?.Name);
+        session.FocusTree();
+        session.MoveSelection(1); // D
+        session.PreviewSelected();
+        data.CompleteFileRead(3, ["D"]);
+        session.UpdateReads();
+
+        // Alt+X in Tree closes active tab B (even though D is selected & previewed), activates right neighbor C, keeps Tree focus
+        Assert.True(session.CloseActiveTab());
+        Assert.Null(session.Preview);
+        Assert.Equal(["A.cs", "C.cs"], session.Tabs.Select(tab => tab.Name));
+        Assert.Equal("C.cs", session.ActiveTab?.Name);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+
+        // Move focus to Document (by switching to A then back to C), close C -> activates left neighbor A, stays in Document focus
+        Assert.True(session.SwitchTab(-1)); // A (focus Document)
+        Assert.True(session.SwitchTab(1));  // C (focus Document)
+        Assert.True(session.CloseActiveTab());
+        Assert.Equal(["A.cs"], session.Tabs.Select(tab => tab.Name));
+        Assert.Equal("A.cs", session.ActiveTab?.Name);
+        Assert.Equal(SessionFocus.Document, session.Focus);
+
+        // Close last tab A -> clears reading area and returns focus to Tree; Enter re-opens selected file D
+        Assert.True(session.CloseActiveTab());
+        Assert.Empty(session.Tabs);
+        Assert.Null(session.ActiveTab);
+        Assert.Null(session.DisplayedContent);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+
+        Assert.True(session.OpenSelected());
+        Assert.Equal(["D.cs"], session.Tabs.Select(tab => tab.Name));
+        Assert.Equal(SessionFocus.Document, session.Focus);
+    }
+
+    [Fact]
+    public void CloseActiveTab_ModifiedTab_IsProtectedAndLeavesPreviewAndStateUnchanged()
     {
         var data = new Builder().WithFiles("A.cs", "B.cs");
         using var session = Prepare(data);
-        data.Reads[0].Source.SetResult(new(["one", "two", "three"]));
+        data.CompleteFileRead(0, ["A"]);
         session.UpdateReads();
 
-        session.Scroll(2, 2);
-        Assert.Equal(1, session.FirstLine);
-        session.ScrollHorizontally(8);
-        session.MoveFile(1);
-        Assert.Equal((0, 0), (session.FirstLine, session.FirstColumn));
-        Assert.Null(session.Preview);
+        session.ActiveTab!.ApplyRead(new FilePreview(["dirty A"]));
+        session.ActiveTab.IsModified = true;
+        session.MoveSelection(1); // B
+        session.PreviewSelected();
+        data.CompleteFileRead(1, ["B"]);
+        session.UpdateReads();
+
+        Assert.False(session.CloseActiveTab());
+        Assert.Single(session.Tabs);
+        Assert.Equal("A.cs", session.ActiveTab.Name);
+        Assert.Equal("B.cs", session.Preview?.RelativePath);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(ReadError.AccessDenied)]
+    public void CloseActiveTab_WhileLoadingAndReopen_CancelsOnlyClosedTabReadAndIgnoresLateResults(ReadError? lateError)
+    {
+        var data = new Builder().WithFiles("A.cs", "B.cs");
+        using var session = Prepare(data);
+        var readA = data.FileReads[0]; // A still loading
+
+        session.MoveSelection(1); // B
+        Assert.True(session.OpenSelected()); // B starts loading (read 1)
+        var readB1 = data.FileReads[1];
+        Assert.NotNull(session.PendingRead);
+
+        // Close B while both A and B are loading -> cancels ONLY B's read, keeps A's read alive
+        Assert.True(session.CloseActiveTab());
+        Assert.True(readB1.Token.IsCancellationRequested);
+        Assert.False(readA.Token.IsCancellationRequested);
+        Assert.Same(readA.Source.Task, session.PendingRead);
+
+        // Reopen B -> starts a new read (read 2)
+        session.FocusTree();
+        Assert.True(session.OpenSelected());
+        var readB2 = data.FileReads[2];
+
+        // Complete fresh read B2, then complete stale read B1 late (data or error) -> ignored!
+        var expectedB = new FilePreview(["fresh B"]);
+        readB2.Source.SetResult(expectedB);
+        session.UpdateReads();
+        readB1.Source.SetResult(new(["stale B"], lateError));
+        session.UpdateReads();
+
+        Assert.Same(expectedB, session.ActiveTab?.Content);
+
+        // A's background read still finishes cleanly while B is active
+        var expectedA = new FilePreview(["ready A"]);
+        readA.Source.SetResult(expectedA);
+        session.UpdateReads();
+        Assert.Same(expectedA, session.Tabs[0].Content);
+        Assert.Null(session.PendingRead);
+    }
+
+    [Fact]
+    public void PendingRead_WakesOnFastFileReadWithoutWaitingForSlowDirectory()
+    {
+        var data = new Builder()
+            .WithDirectory("slowDir")
+            .WithFiles("A.cs", "B.cs")
+            .WithPendingDirectory("slowDir");
+
+        using var session = Prepare(data);
+        data.CompleteFileRead(0, ["A"]);
+        session.UpdateReads();
+
+        // Start slow directory expand
+        session.MoveSelection(-1); // slowDir
+        session.ExpandOrEnterSelected();
+        var dirPending = session.PendingRead;
+        Assert.NotNull(dirPending);
+
+        // Start fast preview on B.cs while slowDir is still loading
+        session.MoveSelection(1); // A.cs
+        session.MoveSelection(1); // B.cs
+        session.PreviewSelected();
+        var combinedPending = session.PendingRead;
+        Assert.NotNull(combinedPending);
+        Assert.NotSame(dirPending, combinedPending);
+        Assert.Same(combinedPending, session.PendingRead); // cached while task set unchanged
+
+        // Complete B.cs -> combined PendingRead completes immediately even though slowDir is pending
+        data.CompleteFileRead(1, ["fast B"]);
+        Assert.True(combinedPending.IsCompleted);
+        Assert.True(session.UpdateReads());
+        Assert.Equal(["fast B"], session.Preview?.Content?.Lines);
+        Assert.Same(dirPending, session.PendingRead);
+        Assert.False(dirPending.IsCompleted);
+    }
+
+    private static void MoveTo(ReadingSession session, string name, int direction)
+    {
+        for (var steps = 0; steps < session.TreeRows.Count; steps++)
+        {
+            if (session.Selected?.Name == name)
+                return;
+
+            Assert.True(session.MoveSelection(direction));
+        }
+
+        Assert.Equal(name, session.Selected?.Name);
     }
 
     private static ReadingSession Prepare(Builder data)
     {
-        var session = new ReadingSession(".", data);
+        var session = new ReadingSession(data.Root, data);
         session.UpdateReads();
         return session;
     }
 
     private sealed class Builder : IProjectReader
     {
-        private readonly List<ProjectEntry> _entries = [];
+        private readonly List<ProjectEntry> _rootEntries = [];
+        private readonly Dictionary<string, DirectoryResponse> _directories = new(StringComparer.Ordinal);
         private string? _requested;
 
-        public List<(string Path, CancellationToken Token, TaskCompletionSource<FilePreview> Source)> Reads { get; } = [];
+        public string Root { get; } = "repo";
+        public List<(string Path, CancellationToken Token, TaskCompletionSource<FilePreview> Source)> FileReads { get; } = [];
+        public List<(string Path, CancellationToken Token, TaskCompletionSource<DirectoryListing> Source)> DirectoryReads { get; } = [];
+
+        public string PathOf(string relative) => $"{Root}/{relative}";
 
         public Builder WithDirectory(string name)
         {
-            _entries.Add(new(name, name, true));
+            _rootEntries.Add(new ProjectEntry(name, PathOf(name), true));
             return this;
         }
 
         public Builder WithFiles(params string[] names)
         {
-            _entries.AddRange(names.Select(name => new ProjectEntry(name, name, false)));
+            _rootEntries.AddRange(names.Select(name => new ProjectEntry(name, PathOf(name), false)));
             return this;
         }
 
@@ -151,14 +1112,103 @@ public sealed class ReadingSessionTests
             return this;
         }
 
-        public Task<DirectoryListing> ReadDirectoryAsync(string startPath, CancellationToken token) =>
-            Task.FromResult(new DirectoryListing(startPath, _entries, _requested));
+        public Builder WithChildren(string relativeDir, Action<ChildBuilder> configure)
+        {
+            var childBuilder = new ChildBuilder(PathOf(relativeDir));
+            configure(childBuilder);
+            _directories[PathOf(relativeDir)] = DirectoryResponse.Ready(childBuilder.Entries);
+            return this;
+        }
+
+        public Builder WithDirectoryError(string relativeDir, ReadError error)
+        {
+            _directories[PathOf(relativeDir)] = DirectoryResponse.Failed(error);
+            return this;
+        }
+
+        public Builder WithDirectoryReplacedByFile(string relativeDir)
+        {
+            _directories[PathOf(relativeDir)] = DirectoryResponse.ReplacedByFile(Path.GetFileName(relativeDir));
+            return this;
+        }
+
+        public Builder WithPendingDirectory(string relativeDir)
+        {
+            _directories[PathOf(relativeDir)] = DirectoryResponse.Pending();
+            return this;
+        }
+
+        public void CompletePendingDirectory(string relativeDir, Action<ChildBuilder> configure)
+        {
+            var fullPath = PathOf(relativeDir);
+            var childBuilder = new ChildBuilder(fullPath);
+            configure(childBuilder);
+            var pending = DirectoryReads.Last(read => read.Path == fullPath);
+            pending.Source.SetResult(new DirectoryListing(fullPath, childBuilder.Entries));
+        }
+
+        public void CompleteFileRead(int index, params string[] lines) =>
+            FileReads[index].Source.SetResult(new FilePreview(lines));
+
+        public Task<DirectoryListing> ReadDirectoryAsync(string startPath, CancellationToken token)
+        {
+            var source = new TaskCompletionSource<DirectoryListing>();
+            DirectoryReads.Add((startPath, token, source));
+
+            if (startPath == Root)
+            {
+                source.SetResult(new DirectoryListing(Root, _rootEntries, _requested));
+                return source.Task;
+            }
+
+            if (_directories.TryGetValue(startPath, out var response))
+            {
+                if (response.Error is { } error)
+                    source.SetResult(new DirectoryListing(startPath, [], Error: error));
+                else if (response.ReplacedByFileName is { } fileName)
+                    source.SetResult(new DirectoryListing(Root, _rootEntries, RequestedFile: fileName));
+                else if (response.Entries is { } entries)
+                    source.SetResult(new DirectoryListing(startPath, entries));
+                return source.Task;
+            }
+
+            source.SetResult(new DirectoryListing(startPath, []));
+            return source.Task;
+        }
 
         public Task<FilePreview> ReadFileAsync(string path, CancellationToken token)
         {
             var source = new TaskCompletionSource<FilePreview>();
-            Reads.Add((path, token, source));
+            FileReads.Add((path, token, source));
             return source.Task;
+        }
+
+        public sealed class ChildBuilder(string parentPath)
+        {
+            public List<ProjectEntry> Entries { get; } = [];
+
+            public ChildBuilder WithDirectory(string name)
+            {
+                Entries.Add(new ProjectEntry(name, $"{parentPath}/{name}", true));
+                return this;
+            }
+
+            public ChildBuilder WithFiles(params string[] names)
+            {
+                Entries.AddRange(names.Select(name => new ProjectEntry(name, $"{parentPath}/{name}", false)));
+                return this;
+            }
+        }
+
+        private sealed record DirectoryResponse(
+            IReadOnlyList<ProjectEntry>? Entries,
+            ReadError? Error,
+            string? ReplacedByFileName)
+        {
+            public static DirectoryResponse Ready(IReadOnlyList<ProjectEntry> entries) => new(entries, null, null);
+            public static DirectoryResponse Failed(ReadError error) => new(null, error, null);
+            public static DirectoryResponse ReplacedByFile(string name) => new(null, null, name);
+            public static DirectoryResponse Pending() => new(null, null, null);
         }
     }
 }
