@@ -147,6 +147,10 @@ def frames(path, markers, initial_check=True):
     require(re.fullmatch(r"(?:\033\[\d+;\d+H)*", pending), "Incomplete frame")
 
 
+# Accept the original background and the rounded cursor with reverse video.
+REVI_CURSOR = r"(?:\033\[48;2;200;192;147m ?|\033\[38;2;200;192;147m\ue0b6\033\[7m)"
+
+
 def selection(body, previous, yazi):
     if yazi:
         # Yazi may replace just the changed suffix of the selected name in the status bar.
@@ -159,7 +163,7 @@ def selection(body, previous, yazi):
         names = re.findall(r"\033\[7m[^\033]*entry-(\d+)", body)
         require(not names or list(map(int, names)) == [pos], "Counter disagrees with selection")
         return pos
-    names = re.findall(r"\033\[48;2;200;192;147m   entry-(\d+)\.txt", body)
+    names = re.findall(REVI_CURSOR + r"  entry-(\d+)\.txt", body)
     require(len(names) <= 1, "Ambiguous Revi selection")
     return int(names[0]) if names else None
 
@@ -407,7 +411,7 @@ def examine_tree(path, data):
 
         if jump_idx < len(jumps) and when >= jumps[jump_idx]["stamp"]:
             target = jumps[jump_idx]["target"]
-            match = re.findall(r"\033\[48;2;200;192;147m ▾ dir-(\d{2})", body)
+            match = re.findall(REVI_CURSOR + r"▾ dir-(\d{2})", body)
             if match and int(match[-1]) == target:
                 jump_lat.append((when - jumps[jump_idx]["stamp"]) * 1000)
                 jump_idx += 1

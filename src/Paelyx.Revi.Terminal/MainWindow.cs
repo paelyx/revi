@@ -258,6 +258,10 @@ internal sealed class MainWindow(ReadingSession session)
             _treeFirst = Math.Min(_treeFirst, Math.Max(0, rows.Count - Rows));
         }
 
+        const int markerWidth = 2;
+        const int minNameWidth = 5;
+        var cursorWidth = width - 2;
+        var maxIndent = Math.Max(0, cursorWidth - markerWidth - minNameWidth);
         for (var row = 0; row < Rows; row++)
         {
             var index = _treeFirst + row;
@@ -267,17 +271,14 @@ internal sealed class MainWindow(ReadingSession session)
                 continue;
             }
 
-            const int markerWidth = 3;
-            const int minNameWidth = 5;
             var node = rows[index];
-            var maxIndent = Math.Max(0, width - markerWidth - minNameWidth);
             var indentWidth = Math.Min(node.Depth * 2, maxIndent);
             var indent = indentWidth == 0 ? "" : new string(' ', indentWidth);
             var marker = !node.Entry.IsDirectory
-                ? "   "
+                ? "  "
                 : node.IsExpanded
-                    ? " ▾ "
-                    : " ▸ ";
+                    ? "▾ "
+                    : "▸ ";
 
             var (suffix, suffixStyle) = node.Entry.IsDirectory
                 ? node.State switch
@@ -291,15 +292,15 @@ internal sealed class MainWindow(ReadingSession session)
 
             if (index == session.SelectedIndex)
             {
-                var cursorStyle = session.Focus == SessionFocus.Tree ? TerminalTheme.Cursor : TerminalTheme.InactiveCursor;
-                var text = TerminalText.Clip(indent + marker + node.Entry.Name + suffix, width);
-                var pad = Math.Max(0, width - UnicodeCalculator.GetWidth(text));
-                _frame.Write(1, row + 1, width, cursorStyle + text + new string(' ', pad) + TerminalTheme.Background);
+                var cursor = session.Focus == SessionFocus.Tree ? TerminalTheme.Cursor : TerminalTheme.InactiveCursor;
+                var text = TerminalText.Clip(indent + marker + node.Entry.Name + suffix, cursorWidth);
+                var pad = Math.Max(0, cursorWidth - UnicodeCalculator.GetWidth(text));
+                _frame.Write(1, row + 1, width, cursor.Start + text + new string(' ', pad) + cursor.End);
                 continue;
             }
 
             var baseStyle = node.Entry.IsDirectory ? TerminalTheme.Directory : TerminalTheme.Text;
-            var mainText = TerminalText.Clip(indent + marker + node.Entry.Name, width);
+            var mainText = TerminalText.Clip(" " + indent + marker + node.Entry.Name, width);
             if (suffix.Length == 0)
             {
                 _frame.Write(1, row + 1, width, baseStyle + mainText);
@@ -354,9 +355,7 @@ internal sealed class MainWindow(ReadingSession session)
             used += 2;
         }
 
-        var activeStyle = session.Focus == SessionFocus.Document
-            ? TerminalTheme.ActiveTab
-            : TerminalTheme.ActiveTabUnfocused;
+        var activeStyle = session.Focus == SessionFocus.Document ? TerminalTheme.Cursor : TerminalTheme.InactiveCursor;
 
         for (var i = start; i <= end; i++)
         {
@@ -378,14 +377,8 @@ internal sealed class MainWindow(ReadingSession session)
             var textBudget = available - 2 - suffix.Length;
             var clipped = textBudget > 0 ? TerminalText.Clip(label.Text, textBudget) + suffix : suffix;
             var cellWidth = UnicodeCalculator.GetWidth(clipped) + 2;
-            if (i == activeIndex)
-            {
-                builder.Append(activeStyle).Append(' ').Append(clipped).Append(' ').Append(TerminalTheme.Background);
-            }
-            else
-            {
-                builder.Append(TerminalTheme.Muted).Append(' ').Append(clipped).Append(' ');
-            }
+            var style = i == activeIndex ? activeStyle : TerminalTheme.InactiveTab;
+            builder.Append(style.Start).Append(clipped).Append(style.End);
 
             used += cellWidth;
         }

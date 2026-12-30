@@ -22,7 +22,7 @@ public sealed class MainWindowTests
         session.UpdateReads();
         var moveOnly = window.Render(80, 10);
 
-        Assert.Contains(TerminalTheme.Cursor + "   B.txt", moveOnly);
+        Assert.Contains(TerminalTheme.Cursor.Start + "  B.txt       " + TerminalTheme.Cursor.End, moveOnly);
         Assert.DoesNotContain("second", moveOnly);
         Assert.DoesNotContain("\e[2;20H", moveOnly);
         Assert.DoesNotContain("C.txt", moveOnly);
@@ -49,7 +49,7 @@ public sealed class MainWindowTests
         session.ActiveTab.IsModified = true;
         var window = new MainWindow(session);
         var modifiedFrame = window.Render(80, 10);
-        Assert.Contains("A.cs*", modifiedFrame);
+        Assert.Contains(TerminalTheme.InactiveCursor.Start + "A.cs*" + TerminalTheme.InactiveCursor.End, modifiedFrame);
 
         window.Handle(Key(ConsoleKey.DownArrow)); // B.cs
         window.Handle(Key(ConsoleKey.Spacebar));
@@ -64,7 +64,7 @@ public sealed class MainWindowTests
         window.Handle(Key(ConsoleKey.DownArrow)); // C.cs
         session.UpdateReads();
         var moveToC = window.Render(80, 10);
-        Assert.Contains(TerminalTheme.Cursor + "   C.cs", moveToC);
+        Assert.Contains(TerminalTheme.Cursor.Start + "  C.cs", moveToC);
         Assert.DoesNotContain("Preview · C.cs", moveToC);
         Assert.DoesNotContain("c1", moveToC);
 
@@ -73,7 +73,26 @@ public sealed class MainWindowTests
         var backToA = window.Render(80, 10);
         Assert.Equal(SessionFocus.Document, session.Focus);
         Assert.Contains("a edited", backToA);
-        Assert.Contains(TerminalTheme.ActiveTab + " A.cs* ", backToA);
+        Assert.Contains(TerminalTheme.Cursor.Start + "A.cs*" + TerminalTheme.Cursor.End, backToA);
+        Assert.Contains(TerminalTheme.InactiveCursor.Start + "  C.cs", backToA);
+    }
+
+    [Fact]
+    public void Render_RoundedEdgesFitNarrowTreeAndBothTabsWithWideNames()
+    {
+        var data = new Builder().WithFile("A.cs").WithFile("界界界.txt");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.DownArrow));
+        window.Handle(Key(ConsoleKey.Enter));
+        session.UpdateReads();
+
+        var frame = window.Render(44, 8);
+
+        var visible = System.Text.RegularExpressions.Regex.Replace(frame, @"\e\[[\d;]+m", "");
+        Assert.Contains("\e[3;2H\uE0B6  界界… \uE0B4", visible);
+        Assert.Contains("─\uE0B6A.cs\uE0B4─\uE0B6界界界.txt\uE0B4─", visible);
+        Assert.Contains(TerminalTheme.InactiveTab.Start + "A.cs" + TerminalTheme.InactiveTab.End, frame);
     }
 
     [Fact]
@@ -112,7 +131,7 @@ public sealed class MainWindowTests
         session.UpdateReads();
 
         var immediate = window.Render(80, 10, now: 100);
-        Assert.Contains(TerminalTheme.Cursor + "   B.txt", immediate);
+        Assert.Contains(TerminalTheme.Cursor.Start + "  B.txt", immediate);
         Assert.DoesNotContain("Loading…", immediate);
         Assert.DoesNotContain("Preview · B.txt", immediate);
         Assert.Equal(40, window.NextRefresh(100));
@@ -191,13 +210,13 @@ public sealed class MainWindowTests
         Assert.True(window.Handle(Key(ConsoleKey.UpArrow, ConsoleModifiers.Control)));
         var jumpUp = window.Render(80, 6);
         Assert.Equal("d1", session.Selected?.Name);
-        Assert.Contains(TerminalTheme.Cursor + " ▾ d1", jumpUp);
+        Assert.Contains(TerminalTheme.Cursor.Start + "▾ d1", jumpUp);
 
         // Ctrl+Down jumps to d3 (row 6, outside viewport) -> scrolls d3 to bottom row
         Assert.True(window.Handle(Key(ConsoleKey.DownArrow, ConsoleModifiers.Control)));
         var jumpDown = window.Render(80, 6);
         Assert.Equal("d3", session.Selected?.Name);
-        Assert.Contains(TerminalTheme.Cursor + " ▾ d3", jumpDown);
+        Assert.Contains(TerminalTheme.Cursor.Start + "▾ d3", jumpDown);
     }
 
     [Fact]
@@ -272,7 +291,7 @@ public sealed class MainWindowTests
         session.UpdateReads();
         var changes = window.Render(80, 6);
 
-        Assert.Contains(TerminalTheme.Cursor + "   C", changes);
+        Assert.Contains(TerminalTheme.Cursor.Start + "  C", changes);
         Assert.DoesNotContain("\e[2;2H", changes);
         Assert.False(window.Handle(Key(ConsoleKey.F12)));
         Assert.Contains("\e[2J", window.Render(90, 8, changed: false));
@@ -402,7 +421,7 @@ public sealed class MainWindowTests
         var emptyFrame = window.Render(38, 8);
         Assert.Empty(session.Tabs);
         Assert.Equal(SessionFocus.Tree, session.Focus);
-        Assert.Contains(TerminalTheme.Cursor, emptyFrame);
+        Assert.Contains(TerminalTheme.Cursor.Start, emptyFrame);
         Assert.Contains("\e[2;14H\e[23X", emptyFrame);
     }
 
@@ -636,7 +655,7 @@ public sealed class MainWindowTests
         Assert.True(window.Handle(Key(ConsoleKey.DownArrow)));
         var afterMove = window.Render(80, 10);
         Assert.DoesNotContain("Path not found.", afterMove);
-        Assert.Contains(TerminalTheme.Cursor + "   A.cs", afterMove);
+        Assert.Contains(TerminalTheme.Cursor.Start + "  A.cs", afterMove);
         Assert.Null(session.DirectoryError);
     }
 
