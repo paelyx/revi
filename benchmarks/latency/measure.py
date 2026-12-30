@@ -230,7 +230,7 @@ def feed_tree(prefix, exe):
         until(esc_stamp + .3)
 
         # Open file-003.txt so tabs are [README.md, file-002.txt, file-003.txt], then measure Ctrl+Alt+Left/Right and Alt+X
-        key(49, 2, 0, 2)  # Alt+1
+        alt1_after_esc = key(49, 2, 0, 2)  # Alt+1
         time.sleep(.1)
         key(40, 80); time.sleep(.08)  # file-002.txt
         key(40, 80); time.sleep(.08)  # file-003.txt
@@ -263,6 +263,7 @@ def feed_tree(prefix, exe):
         exe=exe, mode="tree", markers=[a, b_mark], busy=busy, steady=steady, exit=p.returncode,
         peak_bytes=peak, settled_bytes=settled, expands=expands, branch_jumps=branch_jumps,
         space=space_stamp, enter=enter_stamp, space2=space2_stamp, esc=esc_stamp,
+        alt1_after_esc=alt1_after_esc,
         tab_switch_left=tab_switch_left, tab_switch_right=tab_switch_right, tab_close=tab_close,
     )
     prefix.with_suffix(".json").write_text(json.dumps(payload, indent=2))

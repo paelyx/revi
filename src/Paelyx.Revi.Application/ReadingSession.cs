@@ -337,13 +337,13 @@ public sealed class ReadingSession : IDisposable
         if (existingTab is not null)
         {
             Preview = existingTab.Content is not null
-                ? new DocumentPreview(node.Entry.Name, node.Entry.Path, node.RelativePath, existingTab.Content, sourceTab: null, BumpContentVersion)
-                : new DocumentPreview(node.Entry.Name, node.Entry.Path, node.RelativePath, content: null, sourceTab: existingTab, BumpContentVersion);
+                ? new DocumentPreview(node.Entry.Path, node.RelativePath, existingTab.Content, sourceTab: null, BumpContentVersion)
+                : new DocumentPreview(node.Entry.Path, node.RelativePath, content: null, sourceTab: existingTab, BumpContentVersion);
         }
         else
         {
             var id = ++_nextRequestId;
-            var preview = new DocumentPreview(node.Entry.Name, node.Entry.Path, node.RelativePath, content: null, sourceTab: null, BumpContentVersion);
+            var preview = new DocumentPreview(node.Entry.Path, node.RelativePath, content: null, sourceTab: null, BumpContentVersion);
             preview.MarkLoading(id);
             var cts = new CancellationTokenSource();
             var task = _reader.ReadFileAsync(node.Entry.Path, cts.Token);
@@ -504,7 +504,6 @@ public sealed class ReadingSession : IDisposable
             node.Entry.Name,
             node.Entry.Path,
             node.RelativePath,
-            OnTabBufferChanged,
             BumpContentVersion);
         _tabs.Add(tab);
         ActiveTab = tab;
@@ -533,16 +532,6 @@ public sealed class ReadingSession : IDisposable
         }
 
         return null;
-    }
-
-    private void OnTabBufferChanged(DocumentTab tab)
-    {
-        CancelTabRead(tab);
-
-        if (Preview is { } preview && ReferenceEquals(preview.SourceTab, tab) && tab.Content is not null)
-            preview.ApplyRead(tab.Content);
-
-        ContentVersion++;
     }
 
     private void CancelTabRead(DocumentTab tab)

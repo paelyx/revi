@@ -86,7 +86,7 @@ public sealed class ReadingSessionTests
     [Theory]
     [InlineData(1, "A.cs")]
     [InlineData(-1, "README.md")]
-    public void Start_MissingRequestedFile_RecoversNavigationAndClearsErrorOnFirstMove(int direction, string expected)
+    public void Start_RequestedFileMissingFromNonEmptyListing_RecoversNavigationAndClearsErrorOnFirstMove(int direction, string expected)
     {
         var data = new Builder().WithFiles("A.cs", "README.md").WithRequestedFile("B.cs");
         using var session = Prepare(data);
@@ -129,8 +129,7 @@ public sealed class ReadingSessionTests
         session.UpdateReads();
 
         // Move to tests and expand it
-        while (session.Selected?.Name != "tests")
-            Assert.True(session.MoveSelection(1));
+        MoveTo(session, "tests", 1);
         Assert.True(session.ExpandOrEnterSelected());
         session.UpdateReads();
 
@@ -199,8 +198,7 @@ public sealed class ReadingSessionTests
 
         using var session = Prepare(data);
         // Move to src and expand src and src/Core (leaving alpha, beta above and Ui, tests, zzz below collapsed)
-        while (session.Selected?.Name != "src")
-            session.MoveSelection(1);
+        MoveTo(session, "src", 1);
         Assert.True(session.ExpandOrEnterSelected());
         session.UpdateReads();
         Assert.True(session.ExpandOrEnterSelected()); // Core
@@ -339,13 +337,11 @@ public sealed class ReadingSessionTests
 
         using var session = Prepare(data);
         // Move to top and start loading it
-        while (session.Selected?.Name != "top")
-            session.MoveSelection(-1);
+        MoveTo(session, "top", -1);
         Assert.True(session.ExpandOrEnterSelected());
 
         // Move to after.cs while top is still loading
-        while (session.Selected?.Name != "after.cs")
-            session.MoveSelection(1);
+        MoveTo(session, "after.cs", 1);
         var selectedNode = session.SelectedNode!;
         Assert.Equal(2, session.SelectedIndex);
 
@@ -359,8 +355,7 @@ public sealed class ReadingSessionTests
         Assert.False(session.CollapseOrMoveToParent());
 
         // Move into top/b.cs -> Left moves to parent top -> Left collapses top
-        while (session.Selected?.Name != "b.cs")
-            session.MoveSelection(-1);
+        MoveTo(session, "b.cs", -1);
         Assert.True(session.CollapseOrMoveToParent());
         Assert.Equal("top", session.Selected?.Name);
         Assert.True(session.CollapseOrMoveToParent());
@@ -390,11 +385,12 @@ public sealed class ReadingSessionTests
 
         var tabA = session.ActiveTab!;
         Assert.Equal("A.cs", tabA.Name);
-        tabA.SetBuffer(["edited1", "edited2", "edited3", "edited4", "edited5"], isModified: true);
+        tabA.ApplyRead(new FilePreview(["edited1", "edited2", "edited3", "edited4", "edited5"]));
+        tabA.IsModified = true;
         var caret = new TextPosition(3, 5);
         var selection = new TextSelection(new TextPosition(2, 1), caret);
-        tabA.SetCaret(caret);
-        tabA.SetSelection(selection);
+        tabA.Caret = caret;
+        tabA.Selection = selection;
         tabA.Scroll(2, 2);
         tabA.ScrollHorizontally(8);
         Assert.Equal((2, 8), (tabA.FirstLine, tabA.FirstColumn));
@@ -434,8 +430,7 @@ public sealed class ReadingSessionTests
 
         // Space on open A.cs uses in-memory modified buffer with zero new disk reads and independent scroll
         Assert.True(session.FocusTree());
-        while (session.Selected?.Name != "A.cs")
-            session.MoveSelection(-1);
+        MoveTo(session, "A.cs", -1);
         var readsBefore = data.FileReads.Count;
         Assert.True(session.PreviewSelected());
         Assert.Equal(readsBefore, data.FileReads.Count);
@@ -520,16 +515,14 @@ public sealed class ReadingSessionTests
         session.UpdateReads();
 
         // Open foo.cs (same dir, different case)
-        while (session.Selected?.Name != "foo.cs")
-            session.MoveSelection(1);
+        MoveTo(session, "foo.cs", 1);
         Assert.True(session.OpenSelected());
         data.CompleteFileRead(1, ["lower"]);
         session.UpdateReads();
 
         // Expand src and open src/A.cs
         Assert.True(session.FocusTree());
-        while (session.Selected?.Name != "src")
-            session.MoveSelection(-1);
+        MoveTo(session, "src", -1);
         session.ExpandOrEnterSelected();
         session.UpdateReads();
         session.ExpandOrEnterSelected(); // src/A.cs
@@ -539,8 +532,7 @@ public sealed class ReadingSessionTests
 
         // Expand tests and open tests/A.cs
         Assert.True(session.FocusTree());
-        while (session.Selected?.Name != "tests")
-            session.MoveSelection(1);
+        MoveTo(session, "tests", 1);
         session.ExpandOrEnterSelected();
         session.UpdateReads();
         session.ExpandOrEnterSelected(); // tests/A.cs
@@ -569,8 +561,7 @@ public sealed class ReadingSessionTests
 
         // Preview A.cs, then select src
         Assert.True(session.PreviewSelected());
-        while (session.Selected?.Name != "src")
-            session.MoveSelection(-1);
+        MoveTo(session, "src", -1);
 
         // Space on directory is still a no-op
         Assert.False(session.PreviewSelected());
@@ -592,8 +583,7 @@ public sealed class ReadingSessionTests
         Assert.DoesNotContain(session.TreeRows, row => row.Entry.Name == "Program.cs");
 
         // Enter on empty expanded directory also collapses it
-        while (session.Selected?.Name != "empty")
-            session.MoveSelection(1);
+        MoveTo(session, "empty", 1);
         Assert.True(session.OpenSelected());
         session.UpdateReads();
         Assert.True(session.SelectedNode.IsEmpty);
@@ -817,14 +807,15 @@ public sealed class ReadingSessionTests
         var tabA = session.Tabs[0];
         var tabB = session.Tabs[1];
         var tabC = session.Tabs[2];
-        tabA.SetBuffer(["a edited 1", "a edited 2", "a edited 3"], isModified: true);
-        tabA.SetCaret(new TextPosition(2, 4));
-        tabA.SetSelection(new TextSelection(new TextPosition(1, 0), new TextPosition(2, 4)));
+        tabA.ApplyRead(new FilePreview(["a edited 1", "a edited 2", "a edited 3"]));
+        tabA.IsModified = true;
+        tabA.Caret = new TextPosition(2, 4);
+        tabA.Selection = new TextSelection(new TextPosition(1, 0), new TextPosition(2, 4));
         tabA.Scroll(1, 2);
         tabA.ScrollHorizontally(8);
-        tabB.SetCaret(new TextPosition(1, 2));
+        tabB.Caret = new TextPosition(1, 2);
         tabB.Scroll(2, 2);
-        tabC.SetCaret(new TextPosition(3, 1));
+        tabC.Caret = new TextPosition(3, 1);
         tabC.Scroll(1, 2);
 
         // Return to tree, move selection to D.cs, activate A.cs
@@ -980,7 +971,8 @@ public sealed class ReadingSessionTests
         data.CompleteFileRead(0, ["A"]);
         session.UpdateReads();
 
-        session.ActiveTab!.SetBuffer(["dirty A"], isModified: true);
+        session.ActiveTab!.ApplyRead(new FilePreview(["dirty A"]));
+        session.ActiveTab.IsModified = true;
         session.MoveSelection(1); // B
         session.PreviewSelected();
         data.CompleteFileRead(1, ["B"]);
@@ -1069,6 +1061,19 @@ public sealed class ReadingSessionTests
         Assert.Equal(["fast B"], session.Preview?.Content?.Lines);
         Assert.Same(dirPending, session.PendingRead);
         Assert.False(dirPending.IsCompleted);
+    }
+
+    private static void MoveTo(ReadingSession session, string name, int direction)
+    {
+        for (var steps = 0; steps < session.TreeRows.Count; steps++)
+        {
+            if (session.Selected?.Name == name)
+                return;
+
+            Assert.True(session.MoveSelection(direction));
+        }
+
+        Assert.Equal(name, session.Selected?.Name);
     }
 
     private static ReadingSession Prepare(Builder data)

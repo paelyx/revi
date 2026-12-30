@@ -245,7 +245,9 @@ def examine_manual(path, data, stress):
     # Verify explicit Space triggers (146, and in --stress also 147 binary and 148 oversized).
     space_latencies = {}
     trigger_idx = 0
+    move_idx = 0
     expected_pos = 146
+    expected_preview = 1
     unicode_frames = []
     unicode_start = up_keys[0] if up_keys else float("inf")
     for when, body, size in post_frames:
@@ -257,11 +259,30 @@ def examine_manual(path, data, stress):
         if selected is not None:
             expected_pos = selected
         while trigger_idx + 1 < len(triggers) and when >= triggers[trigger_idx + 1]["stamp"]:
+            trig_done = triggers[trigger_idx]
+            require(trig_done["file"] in space_latencies, f"Missing Space preview for file {trig_done['file']}")
             trigger_idx += 1
+        while move_idx < len(stress_moves) and when >= stress_moves[move_idx]["stamp"]:
+            expected_preview = triggers[move_idx]["file"]
+            require(expected_preview in space_latencies, f"Moved before Space preview completed for file {expected_preview}")
+            move_idx += 1
         trig = triggers[trigger_idx]
         if when >= trig["stamp"] and trig["file"] not in space_latencies:
             if screen.matches_preview(trig["file"], False, stress, preview_banner=True):
                 space_latencies[trig["file"]] = (when - trig["stamp"]) * 1000
+                expected_preview = trig["file"]
+            else:
+                prev_banner = expected_preview != 1
+                is_loading = (
+                    screen.line(2, 62, 292).strip() == f"Preview · entry-{trig['file']:03}.txt"
+                    and screen.line(3, 62, 292).strip() == "Loading…"
+                    and all(not screen.line(row, 62, 292).strip() for row in range(4, 68))
+                )
+                require(is_loading or screen.matches_preview(expected_preview, False, stress, preview_banner=prev_banner),
+                        f"Preview changed unexpectedly before Space for file {trig['file']}")
+        else:
+            require(screen.matches_preview(trig["file"], False, stress, preview_banner=True),
+                    f"Preview swapped after completion for file {trig['file']}")
 
     for trig in triggers:
         require(trig["file"] in space_latencies, f"Missing Space preview for file {trig['file']}")
@@ -354,11 +375,12 @@ def examine_tree(path, data):
     expand_lat = {}
     jump_lat = []
     jump_idx = 0
-    space_lat = enter_lat = esc_lat = None
+    space_lat = enter_lat = space2_lat = esc_lat = None
     tab_switch_lat = []
     tab_close_lat = None
     has_tab_ops = "tab_switch_left" in data
     sw_left_done = sw_right_done = False
+    esc_end = data.get("alt1_after_esc", data["tab_switch_left"] if has_tab_ops else float("inf"))
     total_bytes = 0
 
     for when, body, size in frames(path, data["markers"], initial_check=False):
@@ -379,24 +401,28 @@ def examine_tree(path, data):
                 jump_lat.append((when - jumps[jump_idx]["stamp"]) * 1000)
                 jump_idx += 1
 
-        if space_lat is None and when >= data["space"]:
+        if space_lat is None and data["space"] <= when < data["enter"]:
             if "Preview · dir-04\\file-001.txt" in screen.line(2, 62, 292) and "Branch 04 file 001 line 001" in screen.line(3, 62, 292):
                 space_lat = (when - data["space"]) * 1000
 
-        if enter_lat is None and when >= data["enter"]:
+        if enter_lat is None and data["enter"] <= when < data["space2"]:
             if "Branch 04 file 002 line 001" in screen.line(2, 62, 292):
                 enter_lat = (when - data["enter"]) * 1000
 
-        if esc_lat is None and when >= data["esc"]:
-            if "Branch 04 file 002 line 001" in screen.line(2, 62, 292):
+        if space2_lat is None and data["space2"] <= when < data["esc"]:
+            if "Preview · dir-04\\file-001.txt" in screen.line(2, 62, 292) and "Branch 04 file 001 line 001" in screen.line(3, 62, 292):
+                space2_lat = (when - data["space2"]) * 1000
+
+        if esc_lat is None and data["esc"] <= when < esc_end:
+            if "Preview · " not in screen.line(2, 62, 292) and "Branch 04 file 002 line 001" in screen.line(2, 62, 292):
                 esc_lat = (when - data["esc"]) * 1000
 
         if has_tab_ops:
-            if not sw_left_done and when >= data["tab_switch_left"]:
+            if not sw_left_done and data["tab_switch_left"] <= when < data["tab_switch_right"]:
                 if "Branch 04 file 002 line 001" in screen.line(2, 62, 292):
                     tab_switch_lat.append((when - data["tab_switch_left"]) * 1000)
                     sw_left_done = True
-            if not sw_right_done and when >= data["tab_switch_right"]:
+            if not sw_right_done and data["tab_switch_right"] <= when < data["tab_close"]:
                 if "Branch 04 file 003 line 001" in screen.line(2, 62, 292):
                     tab_switch_lat.append((when - data["tab_switch_right"]) * 1000)
                     sw_right_done = True
@@ -406,11 +432,11 @@ def examine_tree(path, data):
 
     require(len(expand_lat) == len(expands), f"Missing expand frames: {expand_lat}")
     require(jump_idx == len(jumps), f"Missed Ctrl+Up/Down jumps: {jump_idx}/{len(jumps)}")
-    require(space_lat is not None and enter_lat is not None and esc_lat is not None,
-            f"Missing Space/Enter/Esc frames: {(space_lat, enter_lat, esc_lat)}")
+    require(space_lat is not None and enter_lat is not None and space2_lat is not None and esc_lat is not None,
+            f"Missing Space/Enter/Space2/Esc frames: {(space_lat, enter_lat, space2_lat, esc_lat)}")
     if has_tab_ops:
-        require(len(tab_switch_lat) == 2 and tab_close_lat is not None,
-                f"Missing tab switch/close frames: {(tab_switch_lat, tab_close_lat)}")
+        require(sw_left_done and sw_right_done and tab_close_lat is not None,
+                f"Missing tab switch/close frames: {(sw_left_done, sw_right_done, tab_close_lat)}")
 
     metrics = dict(
         expand_wide=list(expand_lat.values()),

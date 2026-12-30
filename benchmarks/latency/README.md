@@ -24,13 +24,29 @@ $baseline
 
 After editing, run both builds in the same series. Keep the saved executable as the comparison point for the task. Yazi gives independent context. Include the stress series for preview changes and the Unicode series for text rendering and scrolling.
 
+For a baseline saved from current Revi (manual Space/Enter preview mode), pass `--baseline-manual`:
+
 ```powershell
 dotnet build Paelyx.Revi.slnx -c Release
 if ($LASTEXITCODE) { throw 'Candidate build failed' }
 $before = Join-Path $baseline 'Paelyx.Revi.Host.exe'
+python benchmarks/latency/measure.py --baseline $before --baseline-manual
+python benchmarks/latency/measure.py --baseline $before --baseline-manual --stress
+python benchmarks/latency/measure.py --baseline $before --baseline-manual --unicode
+```
+
+For an older pre-Mode-A baseline that automatically updates the preview on arrow keys, omit `--baseline-manual`:
+
+```powershell
 python benchmarks/latency/measure.py --baseline $before
 python benchmarks/latency/measure.py --baseline $before --stress
 python benchmarks/latency/measure.py --baseline $before --unicode
+```
+
+`--tree` runs only the candidate build (it does not accept a baseline comparison):
+
+```powershell
+python benchmarks/latency/measure.py --tree
 ```
 
 1. Check both runs for all 120 visible repeats in order, reaching `entry-146.txt` with its corresponding preview. The runner fails on missing candidate steps. Inspect preview counts too. A skipped intermediate read is allowed during rapid input. A completed read must only update the preview if it still belongs to the current selection.

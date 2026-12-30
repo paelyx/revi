@@ -2,20 +2,17 @@ namespace Paelyx.Revi.Application;
 
 public sealed class DocumentTab
 {
-    private readonly Action<DocumentTab> _onBufferChanged;
     private readonly Action _onViewChanged;
 
     internal DocumentTab(
         string name,
         string path,
         string relativePath,
-        Action<DocumentTab> onBufferChanged,
         Action onViewChanged)
     {
         Name = name;
         Path = path;
         RelativePath = relativePath;
-        _onBufferChanged = onBufferChanged;
         _onViewChanged = onViewChanged;
     }
 
@@ -23,41 +20,13 @@ public sealed class DocumentTab
     public string Path { get; }
     public string RelativePath { get; }
     public FilePreview? Content { get; private set; }
-    public bool IsModified { get; private set; }
-    public bool IsLoading => PendingReadId is not null;
-    public TextPosition Caret { get; private set; }
-    public TextSelection? Selection { get; private set; }
+    public bool IsModified { get; internal set; }
+    public TextPosition Caret { get; internal set; }
+    public TextSelection? Selection { get; internal set; }
     public int FirstLine { get; private set; }
     public int FirstColumn { get; private set; }
 
     internal long? PendingReadId { get; private set; }
-
-    public void SetBuffer(IReadOnlyList<string> lines, bool isModified = true)
-    {
-        ArgumentNullException.ThrowIfNull(lines);
-        Content = new FilePreview(lines);
-        IsModified = isModified;
-        PendingReadId = null;
-        _onBufferChanged(this);
-    }
-
-    public void SetCaret(TextPosition caret)
-    {
-        if (Caret == caret)
-            return;
-
-        Caret = caret;
-        _onViewChanged();
-    }
-
-    public void SetSelection(TextSelection? selection)
-    {
-        if (Selection == selection)
-            return;
-
-        Selection = selection;
-        _onViewChanged();
-    }
 
     public bool Scroll(int delta, int rows)
     {

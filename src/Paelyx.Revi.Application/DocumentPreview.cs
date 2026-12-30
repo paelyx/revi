@@ -5,14 +5,12 @@ public sealed class DocumentPreview
     private readonly Action _onViewChanged;
 
     internal DocumentPreview(
-        string name,
         string path,
         string relativePath,
         FilePreview? content,
         DocumentTab? sourceTab,
         Action onViewChanged)
     {
-        Name = name;
         Path = path;
         RelativePath = relativePath;
         Content = content;
@@ -20,11 +18,9 @@ public sealed class DocumentPreview
         _onViewChanged = onViewChanged;
     }
 
-    public string Name { get; }
     public string Path { get; }
     public string RelativePath { get; }
     public FilePreview? Content { get; private set; }
-    public bool IsLoading => Content is null;
     public int FirstLine { get; private set; }
     public int FirstColumn { get; private set; }
 

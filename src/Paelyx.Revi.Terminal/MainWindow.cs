@@ -11,6 +11,12 @@ internal sealed class MainWindow(ReadingSession session)
     private int _width;
     private int _height;
     private int _treeFirst;
+    private bool _canScrollRight;
+    private (long ContentVersion, int FirstLine, int FirstColumn, int Width, int Height)? _canScrollRightKey;
+    private int _tabBarWidth = -1;
+    private SessionFocus _tabBarFocus;
+    private DocumentTab? _tabBarActiveTab;
+    private readonly List<(DocumentTab Tab, bool IsModified)> _tabBarTabs = [];
     private long? _loadingAt;
     private bool _hasContent;
     private long _renderedTreeVersion = -1;
@@ -58,6 +64,9 @@ internal sealed class MainWindow(ReadingSession session)
             session.Preview?.Scroll(0, Math.Max(1, Rows - 1));
             _loadingAt = null;
             _hasContent = false;
+            _canScrollRight = false;
+            _canScrollRightKey = null;
+            _tabBarWidth = -1;
             _renderedTreeVersion = -1;
             _renderedContentVersion = -1;
             _frame.Clear();
@@ -65,6 +74,9 @@ internal sealed class MainWindow(ReadingSession session)
 
         if (width < 32 || height < 4)
         {
+            _canScrollRight = false;
+            _canScrollRightKey = null;
+            _tabBarWidth = -1;
             _renderedTreeVersion = -1;
             _renderedContentVersion = -1;
             _frame.Write(0, 0, width, TerminalTheme.Text + TerminalText.Clip("Ctrl+Q Quit", width));
@@ -174,6 +186,18 @@ internal sealed class MainWindow(ReadingSession session)
 
     private bool CanScrollRight()
     {
+        var key = (session.ContentVersion, session.FirstLine, session.FirstColumn, _width, _height);
+        if (_canScrollRightKey == key)
+            return _canScrollRight;
+
+        var result = ComputeCanScrollRight();
+        _canScrollRight = result;
+        _canScrollRightKey = key;
+        return result;
+    }
+
+    private bool ComputeCanScrollRight()
+    {
         if (_width < 32 || _height < 4 || session.DirectoryError is not null || session.IsLoadingDirectory)
             return false;
 
@@ -243,8 +267,12 @@ internal sealed class MainWindow(ReadingSession session)
                 continue;
             }
 
+            const int markerWidth = 3;
+            const int minNameWidth = 5;
             var node = rows[index];
-            var indent = node.Depth == 0 ? "" : new string(' ', node.Depth * 2);
+            var maxIndent = Math.Max(0, width - markerWidth - minNameWidth);
+            var indentWidth = Math.Min(node.Depth * 2, maxIndent);
+            var indent = indentWidth == 0 ? "" : new string(' ', indentWidth);
             var marker = !node.Entry.IsDirectory
                 ? "   "
                 : node.IsExpanded
@@ -291,6 +319,10 @@ internal sealed class MainWindow(ReadingSession session)
 
     private void DrawTabs(int x, int width)
     {
+        if (!IsTabBarDirty(width))
+            return;
+
+        UpdateTabBarCache(width);
         var tabs = session.Tabs;
         if (tabs.Count == 0)
         {
@@ -341,7 +373,10 @@ internal sealed class MainWindow(ReadingSession session)
             if (available <= 2)
                 break;
 
-            var clipped = TerminalText.Clip(labels[i], available - 2);
+            var label = labels[i];
+            var suffix = label.IsModified ? "*" : "";
+            var textBudget = available - 2 - suffix.Length;
+            var clipped = textBudget > 0 ? TerminalText.Clip(label.Text, textBudget) + suffix : suffix;
             var cellWidth = UnicodeCalculator.GetWidth(clipped) + 2;
             if (i == activeIndex)
             {
@@ -366,12 +401,43 @@ internal sealed class MainWindow(ReadingSession session)
         _frame.Write(x, 0, width + 1, builder.ToString());
     }
 
-    private static string[] BuildTabLabels(IReadOnlyList<DocumentTab> tabs)
+    private bool IsTabBarDirty(int width)
+    {
+        var tabs = session.Tabs;
+        if (_tabBarWidth != width
+            || _tabBarFocus != session.Focus
+            || !ReferenceEquals(_tabBarActiveTab, session.ActiveTab)
+            || _tabBarTabs.Count != tabs.Count)
+        {
+            return true;
+        }
+
+        for (var i = 0; i < tabs.Count; i++)
+        {
+            if (!ReferenceEquals(_tabBarTabs[i].Tab, tabs[i]) || _tabBarTabs[i].IsModified != tabs[i].IsModified)
+                return true;
+        }
+
+        return false;
+    }
+
+    private void UpdateTabBarCache(int width)
+    {
+        var tabs = session.Tabs;
+        _tabBarWidth = width;
+        _tabBarFocus = session.Focus;
+        _tabBarActiveTab = session.ActiveTab;
+        _tabBarTabs.Clear();
+        for (var i = 0; i < tabs.Count; i++)
+            _tabBarTabs.Add((tabs[i], tabs[i].IsModified));
+    }
+
+    private static (string Text, bool IsModified)[] BuildTabLabels(IReadOnlyList<DocumentTab> tabs)
     {
         if (tabs.Count == 1)
         {
             var single = tabs[0];
-            return [single.IsModified ? single.Name + "*" : single.Name];
+            return [(single.Name, single.IsModified)];
         }
 
         var duplicateNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -382,24 +448,24 @@ internal sealed class MainWindow(ReadingSession session)
                 duplicateNames.Add(tabs[i].Name);
         }
 
-        var labels = new string[tabs.Count];
+        var labels = new (string Text, bool IsModified)[tabs.Count];
         for (var i = 0; i < tabs.Count; i++)
         {
             var tab = tabs[i];
             var baseName = duplicateNames.Contains(tab.Name) ? tab.RelativePath : tab.Name;
-            labels[i] = tab.IsModified ? baseName + "*" : baseName;
+            labels[i] = (baseName, tab.IsModified);
         }
 
         return labels;
     }
 
-    private static (int Start, int End) SelectVisibleTabRange(string[] labels, int activeIndex, int maxWidth)
+    private static (int Start, int End) SelectVisibleTabRange((string Text, bool IsModified)[] labels, int activeIndex, int maxWidth)
     {
         var widths = new int[labels.Length];
         var total = 0;
         for (var i = 0; i < labels.Length; i++)
         {
-            widths[i] = UnicodeCalculator.GetWidth(labels[i]) + 2;
+            widths[i] = UnicodeCalculator.GetWidth(labels[i].Text) + (labels[i].IsModified ? 1 : 0) + 2;
             total += widths[i] + (i > 0 ? 1 : 0);
         }
 
@@ -476,6 +542,7 @@ internal sealed class MainWindow(ReadingSession session)
         var lines = content?.Lines ?? [];
         var hasDocument = session.DirectoryError is null && !session.IsLoadingDirectory && (preview is not null || tab is not null);
         var digits = Math.Max(2, lines.Count.ToString(CultureInfo.InvariantCulture).Length);
+        var canScrollRight = false;
 
         for (var row = startRow; row < Rows; row++)
         {
@@ -495,13 +562,17 @@ internal sealed class MainWindow(ReadingSession session)
                 if (index < lines.Count)
                 {
                     var number = (index + 1).ToString(CultureInfo.InvariantCulture).PadLeft(digits);
-                    var text = TerminalText.Slice(lines[index], textWidth - digits - 2, session.FirstColumn, out _);
+                    var text = TerminalText.Slice(lines[index], textWidth - digits - 2, session.FirstColumn, out var clipped);
+                    canScrollRight |= clipped;
                     lineText = $"{TerminalTheme.Muted}{number}  {TerminalTheme.Text}{text}";
                 }
             }
 
             _frame.Write(x + 1, row + 1, textWidth, lineText);
         }
+
+        _canScrollRight = canScrollRight;
+        _canScrollRightKey = (session.ContentVersion, session.FirstLine, session.FirstColumn, _width, _height);
     }
 
     private void DrawStatus(int width, int y)

@@ -45,10 +45,9 @@ public sealed class MainWindowTests
     {
         var data = new Builder().WithFile("A.cs", "a1").WithFile("B.cs", "b1").WithFile("C.cs", "c1");
         using var session = Prepare(data);
+        session.ActiveTab!.ApplyRead(new FilePreview(["a edited"]));
+        session.ActiveTab.IsModified = true;
         var window = new MainWindow(session);
-        window.Render(80, 10);
-
-        session.ActiveTab!.SetBuffer(["a edited"], isModified: true);
         var modifiedFrame = window.Render(80, 10);
         Assert.Contains("A.cs*", modifiedFrame);
 
@@ -183,7 +182,7 @@ public sealed class MainWindowTests
 
         // Move down to d3 (row 6) and expand it
         while (session.Selected?.Name != "d3")
-            window.Handle(Key(ConsoleKey.DownArrow));
+            Assert.True(window.Handle(Key(ConsoleKey.DownArrow)));
         Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
         session.UpdateReads();
         window.Render(80, 6);
@@ -500,7 +499,132 @@ public sealed class MainWindowTests
     }
 
     [Fact]
-    public void Render_MissingRequestedFile_ClearsErrorMessageOnFirstTreeMove()
+    public void Handle_TabSwitchAndCloseFollowedByRightArrowWithoutRender_UsesActiveDocumentBounds()
+    {
+        var data = new Builder()
+            .WithFile("long.txt", new string('x', 100))
+            .WithFile("short.json", "{}");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+
+        // Open short.json as second tab, then switch back to long.txt and render
+        window.Handle(Key(ConsoleKey.DownArrow));
+        window.Handle(Key(ConsoleKey.Enter));
+        session.UpdateReads();
+        Assert.True(window.Handle(Key(ConsoleKey.LeftArrow, ConsoleModifiers.Control | ConsoleModifiers.Alt)));
+        window.Render(80, 24);
+        Assert.Equal("long.txt", session.ActiveTab?.Name);
+
+        // Ctrl+Alt+Right -> short.json, immediately followed by RightArrow without Render
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Control | ConsoleModifiers.Alt)));
+        Assert.False(window.Handle(Key(ConsoleKey.RightArrow)));
+        Assert.Equal("short.json", session.ActiveTab?.Name);
+        Assert.Equal(0, session.FirstColumn);
+        window.Render(80, 24);
+
+        // Ctrl+Alt+Left -> long.txt, immediately followed by RightArrow without Render
+        Assert.True(window.Handle(Key(ConsoleKey.LeftArrow, ConsoleModifiers.Control | ConsoleModifiers.Alt)));
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        Assert.Equal("long.txt", session.ActiveTab?.Name);
+        Assert.Equal(8, session.FirstColumn);
+
+        // Return to short.json, render, then Alt+X close and immediately press RightArrow without Render
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Control | ConsoleModifiers.Alt)));
+        window.Render(80, 24);
+        Assert.True(window.Handle(Key(ConsoleKey.X, ConsoleModifiers.Alt)));
+        Assert.Equal("long.txt", session.ActiveTab?.Name);
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        Assert.Equal(16, session.FirstColumn);
+    }
+
+    [Theory]
+    [InlineData(80)]
+    [InlineData(40)]
+    public void Render_DeeplyNestedTreeInNarrowWindow_PreservesMarkersAndFileNamePrefixes(int width)
+    {
+        var chain = new Builder().WithDirectory("d0");
+        for (var level = 0; level < 8; level++)
+        {
+            var dir = $"d{level}";
+            if (level == 5)
+                chain.WithDirectoryChildren(dir, ["d6"], ["alpha.cs", "beta.cs"]);
+            else if (level == 7)
+                chain.WithDirectoryChildren(dir, ["d8a", "d8b"], []);
+            else
+                chain.WithDirectoryChildren(dir, [$"d{level + 1}"], []);
+        }
+
+        chain.WithDirectoryChildren("d8a", [], ["leaf.cs"]);
+        using var session = Prepare(chain);
+        var window = new MainWindow(session);
+        window.Render(width, 20);
+
+        for (var level = 0; level <= 7; level++)
+        {
+            Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+            session.UpdateReads();
+            Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        }
+
+        var frame = window.Render(width, 20);
+        Assert.Contains("alph", frame);
+        Assert.Contains("beta", frame);
+        Assert.Contains("▸ d8a", frame);
+        Assert.Contains("▸ d8b", frame);
+    }
+
+    [Fact]
+    public void Render_TruncatedModifiedDuplicateTab_KeepsStarDuringPreviewAndAfterEsc()
+    {
+        var data = new Builder()
+            .WithDirectory("very-long-first-folder")
+            .WithDirectory("very-long-second-folder")
+            .WithDirectoryChildren("very-long-first-folder", [], ["Program.cs"])
+            .WithDirectoryChildren("very-long-second-folder", [], ["Program.cs"])
+            .WithFile("preview.txt", "preview body");
+
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        window.Render(40, 10);
+
+        // Open both duplicate-named Program.cs tabs
+        while (session.Selected?.Name != "very-long-first-folder")
+            Assert.True(window.Handle(Key(ConsoleKey.UpArrow)));
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        session.UpdateReads();
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        Assert.True(window.Handle(Key(ConsoleKey.Enter)));
+        session.UpdateReads();
+
+        Assert.True(window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt)));
+        Assert.True(window.Handle(Key(ConsoleKey.DownArrow)));
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        session.UpdateReads();
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        Assert.True(window.Handle(Key(ConsoleKey.Enter)));
+        session.UpdateReads();
+
+        session.ActiveTab!.ApplyRead(new FilePreview(["edited"]));
+        session.ActiveTab.IsModified = true;
+
+        // Open preview.txt from tree while modified long tab is active
+        Assert.True(window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt)));
+        while (session.Selected?.Name != "preview.txt")
+            Assert.True(window.Handle(Key(ConsoleKey.DownArrow)));
+        Assert.True(window.Handle(Key(ConsoleKey.Spacebar)));
+        session.UpdateReads();
+
+        var withPreview = window.Render(40, 10);
+        Assert.Contains("…*", withPreview);
+
+        // Dismiss preview with Esc -> modified marker stays visible
+        Assert.True(window.Handle(Key(ConsoleKey.Escape)));
+        var afterEsc = window.Render(40, 10);
+        Assert.Contains("…*", afterEsc);
+    }
+
+    [Fact]
+    public void Render_RequestedFileMissingFromNonEmptyListing_ClearsErrorMessageOnFirstTreeMove()
     {
         var data = new Builder().WithFile("A.cs", "content").WithRequestedFile("B.cs");
         using var session = Prepare(data);
@@ -553,6 +677,17 @@ public sealed class MainWindowTests
             _directories[dir] = Task.FromResult(new DirectoryListing(dir, entries));
             foreach (var entry in entries)
                 _files[entry.Path] = Task.FromResult(new FilePreview([entry.Name]));
+            return this;
+        }
+
+        public Builder WithDirectoryChildren(string dir, string[] subDirectories, string[] fileNames)
+        {
+            var entries = subDirectories.Select(name => new ProjectEntry(name, name, true))
+                .Concat(fileNames.Select(name => new ProjectEntry(name, $"{dir}/{name}", false)))
+                .ToArray();
+            _directories[dir] = Task.FromResult(new DirectoryListing(dir, entries));
+            foreach (var name in fileNames)
+                _files[$"{dir}/{name}"] = Task.FromResult(new FilePreview([name]));
             return this;
         }
 
