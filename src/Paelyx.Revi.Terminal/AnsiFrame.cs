@@ -28,11 +28,25 @@ internal sealed class AnsiFrame
         _output.Append(content);
     }
 
-    public string Flush()
+    private (int X, int Y)? _cursor;
+
+    public void ForgetStatusHints(int y)
     {
-        if (_output.Length == 0)
+        foreach (var key in _previous.Keys)
+            if (key.Y == y && key.X != 1)
+                _previous.Remove(key);
+    }
+
+    public string Flush((int X, int Y)? cursor = null)
+    {
+        if (_output.Length == 0 && _cursor == cursor)
             return "";
 
+        if (cursor is { } position)
+            _output.Append(CultureInfo.InvariantCulture, $"\e[{position.Y + 1};{position.X + 1}H\e[?25h");
+        else if (_cursor is not null)
+            _output.Append("\e[?25l");
+        _cursor = cursor;
         var frame = $"\e[?2026h{_output}\e[?2026l";
         _output.Clear();
         return frame;

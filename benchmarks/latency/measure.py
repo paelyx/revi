@@ -229,7 +229,7 @@ def feed_tree(prefix, exe):
         esc_stamp = key(27, 1, 27, 0)
         until(esc_stamp + .3)
 
-        # Open file-003.txt so tabs are [README.md, file-002.txt, file-003.txt], then measure Ctrl+Alt+Left/Right and Alt+X
+        # Open file-003.txt so tabs are [README.md, file-002.txt, file-003.txt], then measure Ctrl+Alt+Left/Right and Alt+W
         alt1_after_esc = key(49, 2, 0, 2)  # Alt+1
         time.sleep(.1)
         key(40, 80); time.sleep(.08)  # file-002.txt
@@ -243,8 +243,8 @@ def feed_tree(prefix, exe):
         # Ctrl+Alt+Right -> file-003.txt
         tab_switch_right = key(39, 77, 0, 266)
         until(tab_switch_right + .25)
-        # Alt+X -> close file-003.txt -> activates left neighbor file-002.txt (VK_X = 88, scan = 45, LEFT_ALT = 2)
-        tab_close = key(88, 45, 0, 2)
+        # Alt+W -> close file-003.txt -> activates left neighbor file-002.txt (VK_W = 87, scan = 17, LEFT_ALT = 2)
+        tab_close = key(87, 17, 0, 2)
         until(tab_close + .25)
 
         b_mark = marker(1)
@@ -298,6 +298,7 @@ def feed(prefix, exe, unicode, stress, manual):
         up_keys = []
         open_trigger = None
         page_keys = []
+        editor = prefix.name.startswith("revi-")
 
         if manual:
             # Explicit Space on 146 to measure preview latency in Mode A.
@@ -321,7 +322,10 @@ def feed(prefix, exe, unicode, stress, manual):
                 ot = key(13, 28, 13, 0)  # Enter on 086
                 open_trigger = {"file": 86, "stamp": ot}
                 until(ot + .35)
-                for vk, scan in [(34, 81), (39, 77), (37, 75), (33, 73)] * 5:
+                cycle = [(34, 81), (39, 77), (37, 75)]
+                if editor:
+                    cycle.extend([(35, 79), (36, 71)])  # End and Home force horizontal scrolling.
+                for vk, scan in (cycle + [(33, 73)]) * 5:
                     pt = key(vk, scan)
                     page_keys.append(pt)
                     until(pt + .1)
@@ -349,7 +353,7 @@ def feed(prefix, exe, unicode, stress, manual):
         exe=exe, mode="manual" if manual else "auto", keys=keys, markers=[a, b],
         steady=steady, busy=busy, exit=p.returncode, peak_bytes=peak, settled_bytes=settled,
         extra=extra, preview_triggers=preview_triggers, stress_moves=stress_moves,
-        up_keys=up_keys, open_trigger=open_trigger, page_keys=page_keys,
+        up_keys=up_keys, open_trigger=open_trigger, page_keys=page_keys, editor=editor,
     )
     prefix.with_suffix(".json").write_text(json.dumps(payload, indent=2))
 

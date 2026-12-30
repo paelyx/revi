@@ -384,8 +384,8 @@ public sealed class ReadingSessionTests
 
         var tabA = session.ActiveTab!;
         Assert.Equal("A.cs", tabA.Name);
-        tabA.ApplyRead(new FilePreview(["edited1", "edited2", "edited3", "edited4", "edited5"]));
-        tabA.IsModified = true;
+        tabA.ApplyRead(new FilePreview([""], Version: "original"));
+        Assert.True(session.Insert("edited1\nedited2\nedited3\nedited4\nedited5"));
         var caret = new TextPosition(3, 5);
         var selection = new TextSelection(new TextPosition(2, 1), caret);
         tabA.Caret = caret;
@@ -806,8 +806,8 @@ public sealed class ReadingSessionTests
         var tabA = session.Tabs[0];
         var tabB = session.Tabs[1];
         var tabC = session.Tabs[2];
-        tabA.ApplyRead(new FilePreview(["a edited 1", "a edited 2", "a edited 3"]));
-        tabA.IsModified = true;
+        tabA.ApplyRead(new FilePreview([""], Version: "original"));
+        Assert.True(tabA.Replace("a edited 1\na edited 2\na edited 3"));
         tabA.Caret = new TextPosition(2, 4);
         tabA.Selection = new TextSelection(new TextPosition(1, 0), new TextPosition(2, 4));
         tabA.Scroll(1, 2);
@@ -908,7 +908,7 @@ public sealed class ReadingSessionTests
     }
 
     [Fact]
-    public void CloseActiveTab_ClosesActiveTabDismissesPreviewSelectsNeighborAndReturnsToTreeWhenEmpty()
+    public void CloseActiveTab_ProtectsPreviewThenClosesActiveTabSelectsNeighborAndReturnsToTreeWhenEmpty()
     {
         var data = new Builder().WithFiles("A.cs", "B.cs", "C.cs", "D.cs");
         using var session = Prepare(data);
@@ -935,7 +935,11 @@ public sealed class ReadingSessionTests
         data.CompleteFileRead(3, ["D"]);
         session.UpdateReads();
 
-        // Alt+X in Tree closes active tab B (even though D is selected & previewed), activates right neighbor C, keeps Tree focus
+        Assert.False(session.CloseActiveTab());
+        Assert.False(session.CloseOthers());
+        session.EscapeTree();
+        session.FocusTree();
+        // Alt+W closes active B after preview, activates C and keeps tree focus.
         Assert.True(session.CloseActiveTab());
         Assert.Null(session.Preview);
         Assert.Equal(["A.cs", "C.cs"], session.Tabs.Select(tab => tab.Name));
@@ -970,8 +974,8 @@ public sealed class ReadingSessionTests
         data.CompleteFileRead(0, ["A"]);
         session.UpdateReads();
 
-        session.ActiveTab!.ApplyRead(new FilePreview(["dirty A"]));
-        session.ActiveTab.IsModified = true;
+        session.ActiveTab!.ApplyRead(new FilePreview(["A"], Version: "original"));
+        Assert.True(session.ActiveTab.Replace("dirty "));
         session.MoveSelection(1); // B
         session.PreviewSelected();
         data.CompleteFileRead(1, ["B"]);
@@ -1081,8 +1085,9 @@ public sealed class ReadingSessionTests
         session.UpdateReads();
         var tabs = session.Tabs.ToArray();
         var active = session.ActiveTab!;
+        active.ApplyRead(active.Content! with { Version = "original" });
+        Assert.True(session.Insert("edited "));
         var buffer = active.Content;
-        active.IsModified = true;
         active.Caret = new TextPosition(2, 1);
         var selection = new TextSelection(new TextPosition(1, 0), active.Caret);
         active.Selection = selection;
@@ -1865,6 +1870,362 @@ public sealed class ReadingSessionTests
         Assert.Equal(name, session.Selected?.Name);
     }
 
+    [Fact]
+    public void AutoSave_DebouncesBurstCoalescesTriggersAndSkipsCleanOrUndoneChanges()
+    {
+        var data = new Builder().WithFiles("A");
+        using var session = PrepareEditor(data);
+        Assert.False(session.SaveActive());
+        session.LostFocus();
+        session.Insert("x");
+        session.Undo();
+        data.Advance(2000);
+        session.UpdateReads();
+        Assert.Empty(data.Writes);
+
+        foreach (var ch in "abc")
+        {
+            session.Insert(ch.ToString());
+            data.Advance(900);
+            session.UpdateReads();
+            Assert.Equal(100, session.NextSaveDelay);
+        }
+        Assert.Empty(data.Writes);
+        data.Advance(100);
+        session.UpdateReads();
+        session.SaveActive();
+        session.LostFocus();
+        Assert.Equal("abc", Assert.Single(data.Writes).Content.Lines[0]);
+        data.FinishSave(0);
+        session.UpdateReads();
+        Assert.False(session.Editor!.IsModified);
+        Assert.Equal(Timeout.Infinite, session.NextSaveDelay);
+        Assert.Single(data.Writes);
+        Assert.Single(data.FileReads);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Save_ContinuedTypingOrUndoDuringWrite_PersistsLatestAndWaitsForQuit(bool undo)
+    {
+        var data = new Builder().WithFiles("A");
+        using var session = PrepareEditor(data);
+        session.Insert("one");
+        session.SaveActive();
+        if (undo)
+            session.Undo();
+        else
+            session.Insert("two");
+        session.Quit();
+        Assert.False(session.Quit());
+        Assert.False(session.ShouldQuit);
+        Assert.Equal("one", Assert.Single(data.Writes).Content.Lines[0]);
+        data.FinishSave(0);
+        session.UpdateReads();
+        Assert.Equal("saved0", data.Writes[1].Version);
+        Assert.Equal(undo ? "" : "onetwo", data.Writes[1].Content.Lines[0]);
+        session.Insert("!");
+        data.FinishSave(1);
+        session.UpdateReads();
+        Assert.False(session.ShouldQuit);
+        Assert.Equal(undo ? "!" : "onetwo!", data.Writes[2].Content.Lines[0]);
+        data.FinishSave(2);
+        session.UpdateReads();
+        Assert.True(session.ShouldQuit);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Preview_DuringPendingSave_PreservesIndependentHistoryAndViewport(bool auto)
+    {
+        var data = new Builder().WithFiles("A", "B");
+        using var session = PrepareEditor(data, auto);
+        session.Insert("one\ntwo\nthree");
+        var a = session.Editor!;
+        session.MoveHorizontal(false, true);
+        a.Scroll(1, 2);
+        a.ScrollHorizontally(2);
+        var state = (a.Caret, a.Selection, a.FirstLine, a.FirstColumn);
+        session.FocusTree();
+        session.MoveSelection(1);
+        session.OpenSelected();
+        data.FileReads[1].Source.SetResult(new FilePreview([""], Version: "B"));
+        session.UpdateReads();
+        session.Insert("other");
+        session.FocusTree();
+        session.MoveSelection(-1);
+        session.PreviewSelected();
+        Assert.Same(a.Content, session.DisplayedContent);
+        Assert.False(session.Insert("ignored"));
+        Assert.Equal(0, session.FirstLine);
+        session.EscapeTree();
+        Assert.Equal("other", session.DisplayedContent!.Lines[0]);
+        session.SwitchTab(-1);
+        Assert.Equal(state, (a.Caret, a.Selection, a.FirstLine, a.FirstColumn));
+        session.Insert("E");
+        Assert.Equal("threE", a.Content!.Lines[2]);
+        if (auto)
+        {
+            Assert.Equal(2, data.Writes.Count);
+            Assert.Equal("three", data.Writes[0].Content.Lines[2]);
+            data.FinishSave(0);
+            data.FinishSave(1);
+            session.UpdateReads();
+        }
+        else
+            Assert.Empty(data.Writes);
+        Assert.True(a.IsModified);
+        session.Undo();
+        Assert.Equal("three", a.Content.Lines[2]);
+        Assert.Equal(!auto, a.IsModified);
+        session.SwitchTab(1);
+        session.Undo();
+        Assert.Equal("", session.DisplayedContent!.Lines[0]);
+        Assert.Equal(2, data.FileReads.Count);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Quit_BatchFailureKeepsBothBuffersAndSuccessfulSave(bool auto)
+    {
+        var data = new Builder().WithFiles("A", "B");
+        using var session = PrepareEditor(data, auto);
+        session.Insert("a");
+        OpenNext(data, session);
+        session.Insert("b");
+        session.Quit();
+        if (!auto)
+        {
+            Assert.Equal(["A", "B"], session.ClosePrompt!.Select(tab => tab.Name));
+            session.CancelClose();
+            Assert.Empty(data.Writes);
+            Assert.Equal(2, session.Tabs.Count);
+            session.Quit();
+            session.ResolveClose(true);
+        }
+        Assert.Equal(2, data.Writes.Count);
+        data.FinishSave(0);
+        data.FinishSave(1, SaveError.Conflict);
+        session.UpdateReads();
+        Assert.False(session.ShouldQuit);
+        Assert.False(session.Tabs[0].IsModified);
+        Assert.True(session.Tabs[1].IsModified);
+        Assert.Equal(SaveError.Conflict, session.Tabs[1].SaveError);
+        session.Insert("!");
+        session.LostFocus();
+        data.Advance(5000);
+        session.UpdateReads();
+        Assert.Equal(2, data.Writes.Count);
+        Assert.True(session.SaveActive());
+        Assert.Equal("original", data.Writes[2].Version);
+        data.FinishSave(2);
+        session.UpdateReads();
+        Assert.Null(session.Editor!.SaveError);
+        Assert.False(session.Editor.IsModified);
+    }
+
+    [Fact]
+    public void ManualSave_OnlyActiveTabAndCloseWaitsForPendingWriteEvenOnDiscard()
+    {
+        var data = new Builder().WithFiles("A", "B");
+        using var session = PrepareEditor(data, false);
+        session.Insert("a");
+        OpenNext(data, session);
+        session.Insert("b");
+        session.SwitchTab(-1);
+        session.LostFocus();
+        Assert.Empty(data.Writes);
+        session.SaveActive();
+        session.Insert("new");
+        session.CloseActiveTab();
+        Assert.Equal("A", Assert.Single(session.ClosePrompt!).Name);
+        session.ResolveClose(false);
+        Assert.Equal(2, session.Tabs.Count);
+        Assert.Equal("a", Assert.Single(data.Writes).Content.Lines[0]);
+        data.FinishSave(0);
+        session.UpdateReads();
+        Assert.True(Assert.Single(session.Tabs).IsModified);
+        Assert.Equal("B", session.Editor!.Name);
+        Assert.Single(data.Writes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CloseOthers_OnlyUnpinnedInactiveDirtyTargetsRequireConfirmation(bool pinActive)
+    {
+        var data = new Builder().WithFiles("A", "B", "C", "D");
+        using var session = PrepareEditor(data, false);
+        session.Insert("a");
+        session.TogglePin();
+        OpenNext(data, session);
+        session.Insert("b");
+        if (pinActive)
+            session.TogglePin();
+        var active = session.Editor;
+        OpenNext(data, session);
+        session.Insert("c");
+        OpenNext(data, session);
+        session.TogglePin();
+        session.SwitchTab(-1);
+        session.SwitchTab(-1);
+        session.CloseOthers();
+        Assert.Equal("C", Assert.Single(session.ClosePrompt!).Name);
+        session.ResolveClose(false);
+        Assert.Same(active, session.Editor);
+        Assert.Equal(["A", "B", "D"], session.Tabs.Select(t => t.Name));
+        Assert.True(session.Undo());
+        Assert.True(session.Tabs[0].IsModified);
+        session.CloseActiveTab();
+        Assert.Equal("D", session.Editor!.Name);
+        Assert.Empty(data.Writes);
+    }
+
+    [Fact]
+    public void Conflict_BlocksImplicitRetryAndReloadRequiresCurrentConfirmation()
+    {
+        var data = new Builder().WithFiles("A");
+        using var session = PrepareEditor(data);
+        session.Insert("local");
+        session.SaveActive();
+        data.FinishSave(0, SaveError.Conflict);
+        session.UpdateReads();
+        session.FocusTree();
+        session.Quit();
+        Assert.False(session.ShouldQuit);
+        session.EscapeTree();
+        Assert.True(session.RequestReload());
+        session.ResolveReload(false);
+        Assert.Single(data.FileReads);
+        session.RequestReload();
+        session.ResolveReload(true);
+        session.Insert("!");
+        data.FileReads[1].Source.SetResult(new FilePreview(["stale"], Version: "old"));
+        session.UpdateReads();
+        Assert.Equal(["local!"], session.DisplayedContent!.Lines);
+        session.RequestReload();
+        session.ResolveReload(true);
+        data.FileReads[2].Source.SetResult(new FilePreview(["fresh"], Version: "new"));
+        session.UpdateReads();
+        Assert.Equal(["fresh"], session.DisplayedContent.Lines);
+        Assert.False(session.Editor!.IsModified);
+        Assert.False(session.Undo());
+        Assert.Single(data.Writes);
+    }
+
+    [Fact]
+    public void SuccessfulRevealFlushesButFailedRevealAndLoadingDoNotWrite()
+    {
+        var data = new Builder().WithFiles("A");
+        using var session = new ReadingSession(data.Root, data, data, clock: data);
+        session.UpdateReads();
+        session.OpenSelected();
+        Assert.False(session.Insert("ignored"));
+        data.FileReads[0].Source.SetResult(new FilePreview(["a"], Version: "original"));
+        session.UpdateReads();
+        session.Insert("ok");
+        session.RevealActiveFile();
+        data.Checks[0].Source.SetResult(ReadError.NotFound);
+        session.UpdateReads();
+        Assert.Empty(data.Writes);
+        session.RevealActiveFile();
+        data.Checks[1].Source.SetResult(null);
+        session.UpdateReads();
+        Assert.Single(data.Writes);
+    }
+
+    [Fact]
+    public void OpenReadyPreview_NoVersionOrIncompleteDataCannotBecomeWritable()
+    {
+        var data = new Builder().WithFiles("A", "B");
+        using var session = PrepareEditor(data);
+        session.FocusTree();
+        session.MoveSelection(1);
+        session.PreviewSelected();
+        data.CompleteFileRead(1, "readable");
+        session.UpdateReads();
+        var preview = session.DisplayedContent;
+        session.OpenSelected();
+        Assert.Same(preview, session.DisplayedContent);
+        Assert.False(session.Insert("unsafe"));
+        session.Editor!.ApplyRead(new(["partial"], ReadError.Incomplete, Version: "incomplete"));
+        Assert.False(session.Insert("unsafe"));
+        Assert.False(session.SaveActive());
+        Assert.Empty(data.Writes);
+    }
+
+    [Fact]
+    public void ManualSave_QueuedExplicitSnapshotExcludesLaterTyping()
+    {
+        var data = new Builder().WithFiles("A");
+        using var session = PrepareEditor(data, false);
+        session.Insert("a");
+        session.SaveActive();
+        session.Insert("b");
+        session.SaveActive();
+        session.Insert("c");
+        data.FinishSave(0);
+        session.UpdateReads();
+        Assert.Equal("ab", data.Writes[1].Content.Lines[0]);
+        Assert.Equal("saved0", data.Writes[1].Version);
+        data.FinishSave(1);
+        session.UpdateReads();
+        Assert.Equal(["abc"], session.DisplayedContent!.Lines);
+        Assert.True(session.Editor!.IsModified);
+        Assert.True(session.Undo());
+        Assert.False(session.Editor.IsModified);
+        Assert.Equal(2, data.Writes.Count);
+    }
+
+    [Fact]
+    public void CloseOthers_AutoSaveWaitsOnlyForTargetAndKeepsPinnedWriterAlive()
+    {
+        var data = new Builder().WithFiles("A", "B", "C");
+        using var session = PrepareEditor(data);
+        session.TogglePin();
+        session.Insert("pinned");
+        OpenNext(data, session);
+        session.Insert("other");
+        OpenNext(data, session);
+        session.Insert("active");
+        Assert.True(session.CloseOthers());
+        Assert.Equal(3, session.Tabs.Count);
+        Assert.Equal(2, data.Writes.Count);
+        data.FinishSave(1);
+        session.UpdateReads();
+        Assert.Equal(["A", "C"], session.Tabs.Select(t => t.Name));
+        Assert.Equal("C", session.Editor!.Name);
+        Assert.True(session.Editor.IsModified);
+        Assert.True(session.SaveActive());
+        Assert.Equal(data.PathOf("C"), data.Writes[2].Path);
+        data.FinishSave(0);
+        data.FinishSave(2);
+        session.UpdateReads();
+        Assert.All(session.Tabs, tab => Assert.False(tab.IsModified));
+    }
+
+    private static void OpenNext(Builder data, ReadingSession session)
+    {
+        session.FocusTree();
+        session.MoveSelection(1);
+        session.OpenSelected();
+        data.FileReads[^1].Source.SetResult(new FilePreview([""], Version: "original"));
+        session.UpdateReads();
+    }
+
+    private static ReadingSession PrepareEditor(Builder data, bool auto = true)
+    {
+        var session = new ReadingSession(data.Root, data, data, new(auto), data);
+        session.UpdateReads();
+        data.FileReads[0].Source.SetResult(new FilePreview([""], Version: "original"));
+        session.UpdateReads();
+        session.OpenSelected();
+        return session;
+    }
+
     private static ReadingSession Prepare(Builder data)
     {
         var session = new ReadingSession(data.Root, data);
@@ -1872,8 +2233,25 @@ public sealed class ReadingSessionTests
         return session;
     }
 
-    private sealed class Builder : IProjectReader
+    private sealed class Builder : TimeProvider, IProjectReader, IFileWriter
     {
+        private long _time;
+        public override long TimestampFrequency => 1000;
+        public override long GetTimestamp() => _time;
+        public void Advance(long milliseconds) => _time += milliseconds;
+
+        public List<(string Path, FilePreview Content, string Version, TaskCompletionSource<SaveResult> Source)> Writes { get; } = [];
+
+        public Task<SaveResult> SaveAsync(string path, FilePreview snapshot, string expectedVersion)
+        {
+            var source = new TaskCompletionSource<SaveResult>();
+            Writes.Add((path, snapshot, expectedVersion, source));
+            return source.Task;
+        }
+
+        public void FinishSave(int index, SaveError? error = null) =>
+            Writes[index].Source.SetResult(error is null ? new($"saved{index}") : new(Error: error));
+
         private readonly List<ProjectEntry> _rootEntries = [];
         private readonly Dictionary<string, DirectoryResponse> _directories = new(StringComparer.Ordinal);
         private string? _requested;

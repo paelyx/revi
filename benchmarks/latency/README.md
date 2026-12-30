@@ -43,7 +43,7 @@ python benchmarks/latency/measure.py --baseline $before --stress
 python benchmarks/latency/measure.py --baseline $before --unicode
 ```
 
-`--tree` runs only the candidate build (it does not accept a baseline comparison):
+`--tree` runs only the candidate build (it does not accept a baseline comparison). It checks that Alt+W closes the active file and reveals its neighbor.
 
 ```powershell
 python benchmarks/latency/measure.py --tree
@@ -61,7 +61,7 @@ The runner adapts the Twyx WezTerm recording method. It creates 320 temporary fi
 After startup, the feeder sends 24 Down presses 163 ms apart, one more at 4.2 s, then 120 repeats at 30 Hz after a 250 ms delay. The first press is separate from the other 24 singles. Revi has 66 entry rows here. Repeated movement first scrolls the list at file 67.
 
 - In `--stress`, every file numbered 006, 016, 026 and so on contains 2,097,100 bytes. The next two files contain binary data and a payload one byte over the 2 MiB limit respectively. File 146 exercises a large read immediately after scrolling stops.
-- In `--unicode`, long lines include tabs, Cyrillic, wide characters, emoji and combining marks. After file 146 the feeder sends 60 Up presses, then five cycles of PgDn, Right, Left and PgUp. The report checks the selected names, matching previews and visible text after each page and pan. The extra steps are reported separately from the Down sequence.
+- In `--unicode`, long lines include tabs, Cyrillic, wide characters, emoji and combining marks. After file 146 the feeder sends 60 Up presses, then five cycles of PgDn, Right, Left and PgUp. The editor adds End and Home before PgUp in each cycle. Right and Left move the caret by one cell. End and Home scroll the long line horizontally. The parser checks all 30 editor steps, including cursor positions, and reports `caret` and `editor_scroll` separately from the older 20-step pan scenario. The report checks the selected names, matching previews and visible text after each page and pan. The extra steps are reported separately from the Down sequence.
 
 `first`, `single`, `repeat` and `up` measure the selection highlight.
 
@@ -119,4 +119,4 @@ Across two Unicode series (four runs per build), reversing direction kept the vi
 
 An intermediate experiment raised Terminal.Gui's iteration limit to 500 per second. Repeat median was still 30.31 ms, with 25.36% of a logical CPU during repeats and 2.34% at idle. Twyx customizes Terminal.Gui's input and output via internal APIs. Revi already drew a single custom view and needed no widget hierarchy, so a small Windows adapter covered the current use cases.
 
-[WindowsConsole](../../src/Paelyx.Revi.Terminal/WindowsConsole.cs) waits on console input, including resize events, and the current asynchronous read. The UI drains queued keys before starting a preview. [AnsiFrame](../../src/Paelyx.Revi.Terminal/AnsiFrame.cs) compares fixed regions of each row, erases changed regions and batches output into one synchronized update. A resize invalidates the cache. Wcwidth handles Unicode column widths. This keeps the Windows dependency inside the terminal adapter. Future widgets, text input and other operating systems will need explicit support.
+[WindowsConsole](../../src/Paelyx.Revi.Terminal/WindowsConsole.cs) waits on console input, including resize events, and the current asynchronous read. The UI processes bounded batches of input records and checks completed operations and autosave timers between batches. [AnsiFrame](../../src/Paelyx.Revi.Terminal/AnsiFrame.cs) compares fixed regions of each row, erases changed regions and batches output into one synchronized update. A resize invalidates the cache. Wcwidth handles Unicode column widths. This keeps the Windows dependency inside the terminal adapter. Future widgets, text input and other operating systems will need explicit support.

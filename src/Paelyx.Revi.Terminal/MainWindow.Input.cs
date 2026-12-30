@@ -1,0 +1,177 @@
+using Paelyx.Revi.Application;
+
+namespace Paelyx.Revi.Terminal;
+
+internal sealed partial class MainWindow
+{
+    private readonly IClipboard _clipboard = clipboard ?? new WindowsClipboard();
+    private char? _highSurrogate;
+    private string? _notice;
+    private int _choice;
+    private int _firstPath;
+    private bool Dialog => session.ConfirmReload || session.ClosePrompt is not null;
+
+    public bool Handle(ConsoleKeyInfo key)
+    {
+        if (Dialog)
+            return HandleDialog(key);
+
+        _choice = _firstPath = 0;
+        if (!char.IsLowSurrogate(key.KeyChar))
+            _highSurrogate = null;
+
+        var hadNotice = _notice is not null;
+        _notice = null;
+        var changed = Dispatch(key);
+        if (hadNotice || _notice is not null)
+        {
+            _renderedContentVersion = -1;
+            return true;
+        }
+        return changed;
+    }
+
+    private bool Dispatch(ConsoleKeyInfo key)
+    {
+        if (key is { Key: ConsoleKey.Q, Modifiers: ConsoleModifiers.Control })
+            return session.Quit();
+
+        if (key.Modifiers == ConsoleModifiers.Alt)
+        {
+            return key.Key switch
+            {
+                ConsoleKey.F1 => session.RevealActiveFile(),
+                ConsoleKey.D1 => session.FocusTree(),
+                ConsoleKey.W => session.CloseActiveTab(),
+                ConsoleKey.X => session.CloseOthers(),
+                ConsoleKey.P => session.TogglePin(),
+                _ => false
+            };
+        }
+
+        if (key.Modifiers == (ConsoleModifiers.Control | ConsoleModifiers.Alt)
+            && key.Key is ConsoleKey.LeftArrow or ConsoleKey.RightArrow)
+            return session.SwitchTab(key.Key == ConsoleKey.LeftArrow ? -1 : 1);
+
+        return session.Focus == SessionFocus.Tree ? HandleTree(key) : HandleDocument(key);
+    }
+
+    private bool HandleDialog(ConsoleKeyInfo key)
+    {
+        var count = session.ConfirmReload ? 2 : 3;
+        switch (key.Key)
+        {
+            case ConsoleKey.UpArrow or ConsoleKey.LeftArrow:
+                _choice = (_choice + count - 1) % count;
+                break;
+            case ConsoleKey.DownArrow or ConsoleKey.RightArrow:
+                _choice = (_choice + 1) % count;
+                break;
+            case ConsoleKey.PageDown:
+                _firstPath = Math.Min((session.ClosePrompt?.Count ?? 1) - 1, _firstPath + Math.Max(1, Rows - 2));
+                break;
+            case ConsoleKey.PageUp:
+                _firstPath = Math.Max(0, _firstPath - Math.Max(1, Rows - 2));
+                break;
+            case ConsoleKey.Escape or ConsoleKey.Enter:
+                var cancel = key.Key == ConsoleKey.Escape || _choice == count - 1;
+                if (session.ConfirmReload)
+                    session.ResolveReload(!cancel);
+                else if (cancel)
+                    session.CancelClose();
+                else
+                    session.ResolveClose(_choice == 0);
+                _choice = _firstPath = 0;
+                break;
+            default:
+                return false;
+        }
+        _renderedContentVersion = -1;
+        return true;
+    }
+
+    private bool HandleDocument(ConsoleKeyInfo key)
+    {
+        if (session.Editor is not { Content: { Error: null, Lines.Count: > 0 } content } tab)
+            return false;
+
+        if (key.Modifiers == ConsoleModifiers.Control)
+        {
+            return key.Key switch
+            {
+                ConsoleKey.S => session.SaveActive(),
+                ConsoleKey.R => session.RequestReload(),
+                ConsoleKey.Z => session.Undo(),
+                ConsoleKey.C => Copy(tab, false),
+                ConsoleKey.X => content.CanEdit && Copy(tab, true),
+                ConsoleKey.V => content.CanEdit && Paste(),
+                _ => false
+            };
+        }
+        if (key.Modifiers == (ConsoleModifiers.Control | ConsoleModifiers.Shift) && key.Key == ConsoleKey.Z)
+            return session.Undo(redo: true);
+
+        if (key.Modifiers is 0 or ConsoleModifiers.Shift)
+        {
+            var extend = key.Modifiers != 0;
+            switch (key.Key)
+            {
+                case ConsoleKey.LeftArrow or ConsoleKey.RightArrow:
+                    return session.MoveHorizontal(key.Key == ConsoleKey.RightArrow, extend);
+                case ConsoleKey.Home or ConsoleKey.End:
+                    var col = key.Key == ConsoleKey.Home ? 0 : content.Lines[tab.Caret.Line].Length;
+                    return session.MoveCaret(new(tab.Caret.Line, col), extend);
+                case ConsoleKey.UpArrow or ConsoleKey.DownArrow or ConsoleKey.PageDown or ConsoleKey.PageUp:
+                    var delta = key.Key is ConsoleKey.UpArrow or ConsoleKey.PageUp ? -1 : 1;
+                    var page = key.Key is ConsoleKey.PageDown or ConsoleKey.PageUp;
+                    var line = Math.Clamp(tab.Caret.Line + delta * (page ? Rows : 1), 0, content.Lines.Count - 1);
+                    var cell = tab.PreferredColumn ?? TerminalText.Cell(content.Lines[tab.Caret.Line], tab.Caret.Column);
+                    if (page)
+                        tab.Scroll(delta * Rows, Rows);
+                    return session.MoveCaret(new(line, TerminalText.Column(content.Lines[line], cell)), extend, cell);
+                case ConsoleKey.Backspace or ConsoleKey.Delete:
+                    return session.Delete(key.Key == ConsoleKey.Delete);
+                case ConsoleKey.Enter:
+                    return session.Insert("\n");
+                case ConsoleKey.Tab:
+                    return session.Insert("\t");
+                case ConsoleKey.Spacebar:
+                    return session.Insert(" ");
+            }
+        }
+
+        if (!content.CanEdit || (key.Modifiers & ~ConsoleModifiers.Shift) is not (0 or (ConsoleModifiers.Control | ConsoleModifiers.Alt))
+            || char.IsControl(key.KeyChar))
+            return false;
+        var previous = _highSurrogate;
+        _highSurrogate = null;
+        if (char.IsHighSurrogate(key.KeyChar))
+        {
+            _highSurrogate = key.KeyChar;
+            return false;
+        }
+        if (char.IsLowSurrogate(key.KeyChar))
+            return previous.HasValue && session.Insert(new string([previous.Value, key.KeyChar]));
+        return session.Insert(key.KeyChar.ToString());
+    }
+
+    private bool Copy(DocumentTab tab, bool cut)
+    {
+        if (tab.Selection is null)
+            return false;
+        if (!_clipboard.Copy(tab.SelectedText))
+        {
+            _notice = "Cannot copy to the clipboard.";
+            return false;
+        }
+        return cut && session.Delete(false);
+    }
+
+    private bool Paste()
+    {
+        if (_clipboard.Paste() is { } text)
+            return session.Insert(text);
+        _notice = "Cannot read text from the clipboard.";
+        return false;
+    }
+}

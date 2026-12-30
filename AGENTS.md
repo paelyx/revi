@@ -1,6 +1,6 @@
 # Paelyx.Revi
 
-Revi is a lightweight terminal code reader for Windows, PowerShell 7 and WezTerm. The MVP is read-only. Keep project files, the Git index, working tree and history unchanged when browsing.
+Revi is a lightweight terminal code editor for Windows, PowerShell 7 and WezTerm. Browsing and previewing must never write files. Save only explicitly edited, fully loaded existing UTF-8 documents through the version-checked replacement path. Keep the Git index and history unchanged.
 
 ## Before every task
 
@@ -15,8 +15,8 @@ Read `README.md`, `Paelyx.Revi.slnx` and the relevant project files. When availa
 The initial solution contains the host and two test projects. Add the planned components as their use cases arrive.
 
 - `Paelyx.Revi.Host` parses startup arguments and wires the adapters together in `Program.cs`.
-- `Paelyx.Revi.Application` owns the reading session, navigation, tab rules and use cases. Define ports next to the use cases that need them. Keep the core independent of terminal libraries, disk I/O and Git implementations.
-- `Paelyx.Revi.FileSystem` reads directories and files and translates failures into typed application errors.
+- `Paelyx.Revi.Application` owns the session, navigation, editor history, save decisions and tab rules. Define ports next to the use cases that need them. Keep the core independent of terminal libraries, disk I/O and Git implementations.
+- `Paelyx.Revi.FileSystem` reads directories and files, safely replaces edited documents and translates failures into typed application errors.
 - `Paelyx.Revi.Terminal` maps input to commands, renders session state and restores the terminal on exit.
 
 Each adapter references only `Application` among Revi projects. Keep shared build settings in `src/Directory.Build.props` and `tests/Directory.Build.props`. Follow `.editorconfig` and give each top-level C# type its own file.

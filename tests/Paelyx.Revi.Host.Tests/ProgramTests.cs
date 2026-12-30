@@ -15,4 +15,27 @@ public sealed class ProgramTests
 
         Assert.Equal((0, expected), (exitCode, path));
     }
+
+    [Theory]
+    [InlineData("{}", true, 1000)]
+    [InlineData("""{"editor":{"autoSave":false}}""", false, 1000)]
+    [InlineData("""{"editor":{"autoSaveDelayMs":234}}""", true, 234)]
+    public void Parse_SettingsInheritDefaults(string json, bool enabled, int delay)
+    {
+        var settings = SettingsLoader.Parse(json);
+        Assert.Equal((enabled, delay, null), (settings.AutoSave, settings.AutoSaveDelayMs, settings.Warning));
+    }
+
+    [Theory]
+    [InlineData("{")]
+    [InlineData("""{"editor":null}""")]
+    [InlineData("""{"editor":{"autoSave":"false"}}""")]
+    [InlineData("""{"editor":{"autoSaveDelayMs":0}}""")]
+    [InlineData("""{"editor":{"autoSaveDelayMs":-1}}""")]
+    public void Parse_InvalidSettingsDisableAutosaveAndWarn(string json)
+    {
+        var settings = SettingsLoader.Parse(json);
+        Assert.False(settings.AutoSave);
+        Assert.Contains("Autosave disabled", settings.Warning);
+    }
 }

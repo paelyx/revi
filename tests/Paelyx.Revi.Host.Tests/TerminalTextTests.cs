@@ -27,4 +27,16 @@ public sealed class TerminalTextTests
 
         Assert.Equal(expected, result);
     }
+
+    [Theory]
+    [InlineData("\t界", 2, 6)]
+    [InlineData("👩‍💻", 5, 2)]
+    [InlineData("e\u0301", 2, 1)]
+    [InlineData("ф\tx", 3, 5)]
+    public void CellAndColumn_RoundTripGraphemeBoundaries(string text, int column, int cell)
+    {
+        Assert.Equal(cell, TerminalText.Cell(text, column));
+        Assert.Equal(column, TerminalText.Column(text, cell));
+        Assert.True(TerminalText.Column(text, cell - 1) < column);
+    }
 }

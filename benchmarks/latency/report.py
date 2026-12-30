@@ -329,8 +329,10 @@ def examine_manual(path, data, stress):
         metrics["oversized_preview"] = [space_latencies[148]]
 
     if up_keys:
-        require(len(up_keys) == 60 and open_trigger is not None and len(page_keys) == 20, "Incomplete Unicode manual input")
-        up_lat, up_bytes, page_lat, pan_lat = [], [], [], []
+        editor = data.get("editor", False)
+        steps = 30 if editor else 20
+        require(len(up_keys) == 60 and open_trigger is not None and len(page_keys) == steps, "Incomplete Unicode manual input")
+        up_lat, up_bytes, page_lat, pan_lat, caret_lat = [], [], [], [], []
         enter_open = None
         up_pos = 146
         page = 0
@@ -352,18 +354,34 @@ def examine_manual(path, data, stress):
                     enter_open = (when - open_trigger["stamp"]) * 1000
                 continue
             first = re.search(r"(?:Preview )?\d{3} line \d{3}", body)
-            require(page < 20 and first and first[0] == expected[page % 4] and "👩‍💻" in body, "Unexpected page or pan")
-            if page % 4 in (0, 3):
-                page_lat.append((when - page_keys[page]) * 1000)
+            if editor:
+                step = page % 6
+                row, col = [(34, 67), (34, 68), (34, 67), (34, 291), (34, 67), (2, 67)][step]
+                require(page < steps and f"\033[{row};{col}H\033[?25h" in body, f"Unexpected caret on step {page}")
+                if step in (1, 2):
+                    require(all(f"Preview 086 line {row + 33:03}" in screen.line(row, 62, 292)
+                                for row in range(2, 68)), "Caret motion changed the page")
+                    samples = caret_lat
+                elif step == 3:
+                    require("Preview 086" not in body and "👩‍💻" in body and "Комментарий" in body, "Missing horizontal scroll")
+                    samples = pan_lat
+                else:
+                    require(first and first[0] == expected[3 if step == 5 else 0] and "👩‍💻" in body, "Wrong page")
+                    samples = pan_lat if step == 4 else page_lat
+                samples.append((when - page_keys[page]) * 1000)
             else:
-                pan_lat.append((when - page_keys[page]) * 1000)
+                require(page < steps and first and first[0] == expected[page % 4] and "👩‍💻" in body, "Unexpected page or pan")
+                samples = page_lat if page % 4 in (0, 3) else pan_lat
+                samples.append((when - page_keys[page]) * 1000)
             page += 1
-        require(up_pos == 86 and enter_open is not None and page == 20, "Incomplete manual Unicode run")
+        require(up_pos == 86 and enter_open is not None and page == steps, "Incomplete manual Unicode run")
         metrics["up"] = up_lat
         metrics["up_bytes"] = up_bytes
         metrics["enter_open"] = [enter_open]
         metrics["page"] = page_lat
-        metrics["pan"] = pan_lat
+        metrics["editor_scroll" if editor else "pan"] = pan_lat
+        if editor:
+            metrics["caret"] = caret_lat
 
     if "peak_bytes" in data:
         metrics["peak_mib"] = [data["peak_bytes"] / 2**20]

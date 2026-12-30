@@ -1,6 +1,6 @@
 namespace Paelyx.Revi.Application;
 
-public sealed class ReadingSession : IDisposable
+public sealed partial class ReadingSession : IDisposable
 {
     private readonly IProjectReader _reader;
     private readonly List<TreeNode> _rootNodes = [];
@@ -19,10 +19,14 @@ public sealed class ReadingSession : IDisposable
     private long _nextRequestId;
     private bool _disposed;
 
-    public ReadingSession(string startPath, IProjectReader reader)
+    public ReadingSession(string startPath, IProjectReader reader, IFileWriter? writer = null,
+        EditorSettings? settings = null, TimeProvider? clock = null)
     {
         ArgumentNullException.ThrowIfNull(reader);
         _reader = reader;
+        _writer = writer;
+        Settings = settings ?? new EditorSettings();
+        _clock = clock ?? TimeProvider.System;
         Root = startPath;
 
         var cts = new CancellationTokenSource();
@@ -66,7 +70,7 @@ public sealed class ReadingSession : IDisposable
     // discard stale directory, tab and preview results, including errors.
     public bool UpdateReads()
     {
-        var changed = false;
+        var changed = UpdateWrites();
 
         if (_rootRead is { Task.IsCompleted: true } rootRead)
         {
@@ -502,6 +506,8 @@ public sealed class ReadingSession : IDisposable
             return;
         }
 
+        if (Focus == SessionFocus.Document)
+            Flush(tab);
         if (ClearPreview() || Focus != SessionFocus.Tree)
             ContentVersion++;
         SelectedIndex = target.RowIndex;
@@ -568,6 +574,7 @@ public sealed class ReadingSession : IDisposable
         if (Focus == SessionFocus.Tree)
             return false;
 
+        Flush(ActiveTab);
         Focus = SessionFocus.Tree;
         TreeVersion++;
         ContentVersion++;
@@ -744,6 +751,10 @@ public sealed class ReadingSession : IDisposable
         if (node.Entry.IsDirectory)
             return node.IsExpanded ? CollapseOrMoveToParent() : ExpandOrEnterSelected();
 
+        if (_close is not null)
+            return false;
+        if (ActiveTab?.Path != node.Entry.Path)
+            Flush(ActiveTab);
         var previousPreview = Preview;
         ClearPreview();
         OpenTabForNode(node, previousPreview);
@@ -765,44 +776,12 @@ public sealed class ReadingSession : IDisposable
 
         var nextIndex = (currentIndex + Math.Sign(direction) + _tabs.Count) % _tabs.Count;
         ClearPreview();
+        Flush(ActiveTab);
         ActiveTab = _tabs[nextIndex];
         if (Focus != SessionFocus.Document)
         {
             Focus = SessionFocus.Document;
             TreeVersion++;
-        }
-
-        ContentVersion++;
-        return true;
-    }
-
-    public bool CloseActiveTab()
-    {
-        CancelReveal();
-        if (ActiveTab is not { } tab || tab.IsModified)
-            return false;
-
-        var index = _tabs.IndexOf(tab);
-        if (index < 0)
-            return false;
-
-        CancelTabRead(tab);
-        tab.ClearPendingRead();
-        ClearPreview();
-        _tabs.RemoveAt(index);
-
-        if (_tabs.Count == 0)
-        {
-            ActiveTab = null;
-            if (Focus != SessionFocus.Tree)
-            {
-                Focus = SessionFocus.Tree;
-                TreeVersion++;
-            }
-        }
-        else
-        {
-            ActiveTab = _tabs[index < _tabs.Count ? index : index - 1];
         }
 
         ContentVersion++;
@@ -856,6 +835,8 @@ public sealed class ReadingSession : IDisposable
             return;
 
         _disposed = true;
+        if (_reload is not null)
+            CancelAndDispose(_reload.Cancellation);
         CancelReveal();
         if (_rootRead is not null)
         {
@@ -1068,13 +1049,17 @@ public sealed class ReadingSession : IDisposable
             + (_rootRead is not null ? 1 : 0)
             + (_previewRead is not null ? 1 : 0)
             + _tabReads.Count
-            + _directoryReads.Count;
+            + _directoryReads.Count + _writes.Count + (_reload is null ? 0 : 1);
 
         if (count == 0)
             return null;
 
         if (count == 1)
         {
+            if (_reload is not null)
+                return _reload.Task;
+            if (_writes.Count > 0)
+                return _writes.Values.First().Task;
             if (check is not null)
                 return check.Task;
             if (refresh is not null)
@@ -1103,6 +1088,10 @@ public sealed class ReadingSession : IDisposable
         for (var i = 0; i < _directoryReads.Count; i++)
             tasks[index++] = _directoryReads[i].Task;
 
+        foreach (var write in _writes.Values)
+            tasks[index++] = write.Task;
+        if (_reload is not null)
+            tasks[index] = _reload.Task;
         return Task.WhenAny(tasks);
     }
 

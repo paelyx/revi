@@ -1,6 +1,7 @@
 using System.Text;
 using Paelyx.Revi.Application;
 using Paelyx.Revi.FileSystem;
+using Paelyx.Revi.Host;
 using Xunit;
 
 namespace Paelyx.Revi.IntegrationTests;
@@ -173,6 +174,254 @@ public sealed class ReadingSessionIntegrationTests
         Assert.Null(session.RevealError);
         Assert.Same(bNode, session.TreeRows.Single(row => row.Entry.Name == "B.txt"));
         Assert.Equal("unchanged", await File.ReadAllTextAsync(fixture.PathOf("src/B.txt")));
+    }
+
+    [Theory]
+    [InlineData("", false, "\n")]
+    [InlineData("", true, "\n")]
+    [InlineData("\r\n\r\n", true, "\r\n")]
+    [InlineData("first\nsecond\n", false, "\n")]
+    [InlineData("first\r\nsecond\nthird", true, "\r\n")]
+    [InlineData("first\nsecond\r\nthird\r\nlast", false, "\r\n")]
+    [InlineData("first\rsecond\rlast", true, "\r")]
+    public async Task EditAndReopen_RetainsExactBytesAndUsesPreferredEnding(string original, bool bom, string ending)
+    {
+        using var fixture = new Fixture();
+        var path = fixture.PathOf("a.txt");
+        var encoding = new UTF8Encoding(bom);
+        File.WriteAllText(path, original, encoding);
+        using var session = new ReadingSession(path, new ProjectReader(), new ProjectWriter());
+        await WaitForPendingReadsAsync(session);
+        session.OpenSelected();
+        Assert.True(session.Insert("界\n"));
+        Assert.True(session.Quit());
+        Assert.False(session.ShouldQuit);
+        await WaitForPendingReadsAsync(session);
+
+        Assert.True(session.ShouldQuit);
+        byte[] expected = [.. encoding.GetPreamble(), .. encoding.GetBytes("界" + ending + original)];
+        Assert.Equal(expected, File.ReadAllBytes(path));
+        Assert.Single(Directory.GetFiles(fixture.Root));
+        using var reopened = new ReadingSession(path, new ProjectReader());
+        await WaitForPendingReadsAsync(reopened);
+        Assert.Equal("界", reopened.DisplayedContent!.Lines[0]);
+        Assert.True(reopened.DisplayedContent.CanEdit);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Save_LimitAndLongLines_PreservesMixedEndingsAndCanSaveAgain(bool bom)
+    {
+        using var fixture = new Fixture();
+        var path = fixture.PathOf("a.txt");
+        var encoding = new UTF8Encoding(bom);
+        const string tail = "\r\nabc\n\r\n";
+        var line = new string('x', 2 * 1024 * 1024 - tail.Length - encoding.GetPreamble().Length);
+        File.WriteAllText(path, line + tail, encoding);
+        using var session = new ReadingSession(path, new ProjectReader(), new ProjectWriter(), new(false));
+        await WaitForPendingReadsAsync(session);
+        session.OpenSelected();
+        session.MoveCaret(new(1, 0), false);
+        Assert.True(session.Delete(true));
+        Assert.True(session.SaveActive());
+        await WaitForPendingReadsAsync(session);
+        Assert.True(session.Insert("Z"));
+        Assert.True(session.SaveActive());
+        await WaitForPendingReadsAsync(session);
+
+        byte[] expected = [.. encoding.GetPreamble(), .. encoding.GetBytes(line + "\r\nZbc\n\r\n")];
+        Assert.Equal(expected, File.ReadAllBytes(path));
+        Assert.False(session.ActiveTab!.IsModified);
+    }
+
+    [Theory]
+    [InlineData("deleted", SaveError.Conflict)]
+    [InlineData("same size and time", SaveError.Conflict)]
+    [InlineData("read-only", SaveError.AccessDenied)]
+    [InlineData("locked", SaveError.WriteFailed)]
+    [InlineData("deny replacement", SaveError.WriteFailed)]
+    public async Task FailedSave_RetainsBufferAndNeverRecreatesOrOverwritesTarget(string change, SaveError expected)
+    {
+        using var fixture = new Fixture().WithFile("a.txt", "old");
+        var path = fixture.PathOf("a.txt");
+        using var session = new ReadingSession(path, new ProjectReader(), new ProjectWriter());
+        await WaitForPendingReadsAsync(session);
+        session.OpenSelected();
+        Assert.True(session.Insert("my "));
+        var time = File.GetLastWriteTimeUtc(path);
+        if (change == "deleted")
+            File.Delete(path);
+        if (change == "same size and time")
+        {
+            File.WriteAllText(path, "new");
+            File.SetLastWriteTimeUtc(path, time);
+        }
+        if (change == "read-only")
+            File.SetAttributes(path, FileAttributes.ReadOnly);
+        try
+        {
+            using var held = change switch
+            {
+                "locked" => File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None),
+                "deny replacement" => File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite),
+                _ => null
+            };
+            session.Quit();
+            await WaitForPendingReadsAsync(session);
+            Assert.False(session.ShouldQuit);
+            Assert.Equal(expected, session.ActiveTab!.SaveError);
+            Assert.True(session.ActiveTab.IsModified);
+            Assert.Equal(["my old"], session.DisplayedContent!.Lines);
+        }
+        finally
+        {
+            if (change == "read-only")
+                File.SetAttributes(path, FileAttributes.Normal);
+        }
+        Assert.Empty(Directory.GetFiles(fixture.Root, "*.tmp"));
+        if (change == "deleted")
+            Assert.False(File.Exists(path));
+        else
+            Assert.Equal(change == "same size and time" ? "new" : "old", File.ReadAllText(path));
+    }
+
+    [Fact]
+    public async Task Save_InvalidUtf16InSnapshot_FailsDuringPreparationAndCleansUp()
+    {
+        using var fixture = new Fixture().WithFile("a", "initial");
+        var path = fixture.PathOf("a");
+        var preview = await new ProjectReader().ReadFileAsync(path, CancellationToken.None);
+        var invalid = preview with { Lines = ["\uD800"] };
+
+        var result = await new ProjectWriter().SaveAsync(path, invalid, preview.Version!);
+
+        Assert.Equal(SaveError.WriteFailed, result.Error);
+        Assert.Equal("initial", File.ReadAllText(path));
+        Assert.Single(Directory.GetFiles(fixture.Root));
+    }
+
+    [Fact]
+    public async Task PreviewReuse_ReadOnlyAndWideFilesCannotBeEdited()
+    {
+        using var fixture = new Fixture().WithFile("a", "original").WithFile("b", "readonly");
+        var path = fixture.PathOf("b");
+        File.WriteAllText(fixture.PathOf("a"), "wide", Encoding.Unicode);
+        File.SetAttributes(path, FileAttributes.ReadOnly);
+        try
+        {
+            using var session = new ReadingSession(fixture.Root, new ProjectReader(), new ProjectWriter());
+            await WaitForPendingReadsAsync(session);
+            session.OpenSelected();
+            Assert.Equal(ReadError.UnsupportedEncoding, session.DisplayedContent!.ReadOnlyReason);
+            Assert.False(session.Insert("abc"));
+            session.FocusTree();
+            session.MoveSelection(1);
+            session.PreviewSelected();
+            await WaitForPendingReadsAsync(session);
+            var preview = session.DisplayedContent;
+            session.OpenSelected();
+            Assert.Same(preview, session.DisplayedContent);
+            Assert.Equal(ReadError.AccessDenied, preview!.ReadOnlyReason);
+            Assert.False(session.Insert("abc"));
+        }
+        finally
+        {
+            File.SetAttributes(path, FileAttributes.Normal);
+        }
+    }
+
+    [Fact]
+    public void Settings_PortableTakesPrecedenceAndInvalidFileIsPreserved()
+    {
+        using var fixture = new Fixture().WithDirectory("exe").WithDirectory("custom");
+        var exe = fixture.PathOf("exe");
+        var custom = fixture.PathOf("custom");
+        Assert.Equal(new EditorSettings(), SettingsLoader.Load(exe, null, fixture.Root));
+
+        fixture.WithFile("Paelyx/Revi/settings.json", """{"editor":{"autoSaveDelayMs":300}}""")
+            .WithFile("custom/settings.json", """{"editor":{"autoSave":false}}""")
+            .WithFile("exe/settings.json", "{");
+        Assert.Equal(new EditorSettings(true, 300), SettingsLoader.Load(exe, null, fixture.Root));
+        Assert.Equal(new EditorSettings(false), SettingsLoader.Load(exe, custom, fixture.Root));
+
+        fixture.WithFile("exe/portable", "");
+        var settings = SettingsLoader.Load(exe, custom, fixture.Root);
+        Assert.False(settings.AutoSave);
+        Assert.NotNull(settings.Warning);
+        Assert.Equal("{", File.ReadAllText(fixture.PathOf("exe/settings.json")));
+        Assert.False(SettingsLoader.Load(exe, ".", fixture.Root).AutoSave);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EditAcrossTabs_PreviewDuringSaveAndReopenAfterExit(bool auto)
+    {
+        const string original = "first\r\nsecond\nthird\r\nlast";
+        using var fixture = new Fixture().WithFile("a.txt", original).WithFile("b.txt", "other");
+        var path = fixture.PathOf("a.txt");
+        var writer = new DelayedWriter();
+        using var session = new ReadingSession(path, new ProjectReader(), writer, new(auto, 60000));
+        await WaitForPendingReadsAsync(session);
+        session.OpenSelected();
+        session.MoveCaret(new(2, 5), false);
+        session.Insert(" fragment");
+        session.MoveHorizontal(false, true);
+        session.Editor!.FollowCaret(2, 5, 13);
+        var state = (session.Editor.Caret, session.Editor.Selection, session.FirstLine, session.FirstColumn);
+        session.FocusTree();
+        Assert.Equal(auto ? 1 : 0, writer.Count);
+        session.MoveSelection(1);
+        session.OpenSelected();
+        while (session.DisplayedContent is null)
+        {
+            await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+            session.UpdateReads();
+        }
+        session.FocusTree();
+        session.MoveSelection(-1);
+        session.PreviewSelected();
+        Assert.Equal("third fragment", session.DisplayedContent.Lines[2]);
+        session.EscapeTree();
+        Assert.Equal(["other"], session.DisplayedContent.Lines);
+        session.SwitchTab(-1);
+        Assert.Equal(state, (session.Editor.Caret, session.Editor.Selection, session.FirstLine, session.FirstColumn));
+        session.Undo();
+        Assert.True(session.Undo(redo: true));
+        session.MoveHorizontal(false, true);
+        session.Insert("T");
+        Assert.Equal(original, File.ReadAllText(path));
+        session.Quit();
+        if (!auto)
+        {
+            Assert.Equal(0, writer.Count);
+            session.ResolveClose(true);
+        }
+
+        Assert.False(session.ShouldQuit);
+        writer.Release.SetResult();
+        await WaitForPendingReadsAsync(session);
+        Assert.True(session.ShouldQuit);
+        Assert.Equal(auto ? 2 : 1, writer.Count);
+        Assert.Equal("first\r\nsecond\nthird fragmenT\r\nlast"u8.ToArray(), File.ReadAllBytes(path));
+        using var reopened = new ReadingSession(path, new ProjectReader());
+        await WaitForPendingReadsAsync(reopened);
+        Assert.Equal("third fragmenT", reopened.DisplayedContent!.Lines[2]);
+    }
+
+    private sealed class DelayedWriter : IFileWriter
+    {
+        private readonly ProjectWriter _writer = new();
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Count { get; private set; }
+
+        public async Task<SaveResult> SaveAsync(string path, FilePreview snapshot, string expectedVersion)
+        {
+            Count++;
+            await Release.Task;
+            return await _writer.SaveAsync(path, snapshot, expectedVersion);
+        }
     }
 
     private static async Task WaitForPendingReadsAsync(ReadingSession session)

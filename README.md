@@ -1,7 +1,8 @@
 # Revi
 
-Revi is a read-only terminal code reader for Windows and WezTerm.
-Browse the file tree on the left and read files on the right.
+Revi is a terminal code editor for Windows and WezTerm.
+Browse the tree on the left and press Enter to edit an existing file on the right.
+**Autosave is on by default.** Browsing and previewing files never change them.
 
 ## Getting started
 
@@ -23,20 +24,75 @@ Pass a subdirectory or a file to open it directly.
 | --- | --- |
 | Alt+1 | Focus the file tree at its previous selection |
 | Alt+F1 | Expand the path to the active tab, select its file and focus the tree. Dismiss the preview on success |
-| ↑ / ↓ | Move between visible files and directories in the tree, or scroll by line in the document |
+| ↑ / ↓ | Move between visible files and directories in the tree, or move the caret vertically |
 | Ctrl+↑ / Ctrl+↓ | Jump between expanded directories in the tree, stepping onto the adjacent collapsed folder at the edge |
-| → | Expand a directory, or move to its first child; pan right in the document |
-| ← | Collapse an expanded directory, or move to its parent; pan left in the document |
+| → | Expand a directory, or move to its first child; move the caret right in the document |
+| ← | Collapse an expanded directory, or move to its parent; move the caret left in the document |
 | Space | Show a single temporary preview for the selected file while staying in the tree |
 | Enter | Toggle expand or collapse on a directory; on a file, dismiss any preview, open or activate its tab and focus the document |
 | Ctrl+Alt+← / Ctrl+Alt+→ | Switch to the previous or next open tab |
-| Alt+X | Close the active tab |
+| Alt+P | Pin or unpin the active tab without moving it. A `+` marks pinned tabs |
+| Alt+W | Close the active tab, including a pinned tab. Select its right neighbor if possible |
+| Alt+X | Close the other unpinned tabs. Both close commands are disabled during preview |
 | Esc | Dismiss any preview in the tree and return focus to the active document |
 | PgUp / PgDn | Page through the file tree when focused there, or scroll the document by one page |
-| Ctrl+Q | Return to the shell |
+| Home / End | Move to the start or end of the line |
+| Shift + arrows, Home, End or paging keys | Extend or shrink a selection |
+| Enter / Tab | Insert a line break or a tab in the editor |
+| Backspace / Delete | Remove the selection or one grapheme before / after the caret. At line boundaries join lines |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy or cut the selection, or paste clipboard text as one edit |
+| Ctrl+Z / Ctrl+Shift+Z | Undo / redo in this tab, including after saving |
+| Ctrl+S | Save the active editor immediately, or retry a failed save |
+| Ctrl+R | After a save failure, ask before discarding local edits and reloading |
+| Ctrl+Q | Close all tabs, including pinned tabs, and return to the shell |
 
-Previews support UTF-8 and BOM-marked Unicode text up to 2 MiB.
-Binary files, unsupported encodings and larger files show a message.
+Opening a file from a preview reuses its snapshot. Space on an open file shows the current text,
+including local edits. Esc returns to the editor with its own selection, scroll position and history.
+
+## Saving
+
+Revi edits completely loaded UTF-8 files up to 2 MiB, with or without a BOM.
+Files without write access, reparse points and BOM-marked UTF-16/32 text are read-only.
+Loading, incomplete, binary, unsupported and oversized files cannot be edited.
+Revi preserves the BOM, mixed line endings and the final newline unless edited.
+Inserted lines use the most frequent ending, with ties going to the first one encountered.
+The default for a single line is LF. Tabs occupy up to four cells.
+
+Revi reads `settings.json` at startup. A `portable` file beside the executable selects that directory.
+Otherwise set `REVI_CONFIG_DIR` to an absolute directory or use `%APPDATA%\Paelyx\Revi`.
+Missing files and omitted fields use these defaults.
+
+```json
+{
+  "editor": {
+    "autoSave": true,
+    "autoSaveDelayMs": 1000
+  }
+}
+```
+
+Use a positive integer delay in milliseconds. Invalid settings disable autosave and show a warning.
+Correct the file and restart. Revi leaves the settings file untouched.
+
+- **Automatic.** Each edit restarts that tab's timer. Switching tabs or returning to the tree
+  saves the outgoing document. Terminal focus loss saves all changes if reported by the terminal.
+  Closing or quitting waits for the latest changes to the targeted files. Ordinary saves are silent.
+- **Manual.** Set `autoSave` to `false`. A `*` marks unsaved tabs. Only Ctrl+S or confirming Save
+  in a close dialog writes changes. Multiple modified targets get Save All, Discard All and Cancel.
+  Use arrows to choose, Enter to confirm and Esc to cancel. PgUp and PgDn page through paths.
+
+### If saving fails
+
+A `!` marks the affected tab. Activate it to see the error and path. Revi stops automatic retries
+and keeps edits available. Copy the text with Ctrl+C, fix permissions or release a lock, then
+retry with Ctrl+S. If another program changed or removed the file, preserve your edits elsewhere
+before confirming Ctrl+R. Reload only replaces the buffer after a successful editable read.
+Failed saves block closure of the entire group. Changes already saved remain on disk.
+
+Revi writes and flushes a temporary file in the same directory, compares the current file's SHA-256
+with the last loaded or saved bytes, then replaces the existing file. A missing target is never recreated.
+Another process can still change the path between the final check and replacement.
+Revi performs no staging, commits or other Git operations.
 
 See the [WezTerm benchmark](benchmarks/latency/README.md) to compare navigation and preview latency across Revi builds and Yazi.
 
