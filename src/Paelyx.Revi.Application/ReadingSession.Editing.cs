@@ -176,8 +176,6 @@ public sealed partial class ReadingSession
             }
         }
 
-        if (_close is not null && ClosePrompt is null)
-            changed |= FinishClose();
         return changed;
     }
 

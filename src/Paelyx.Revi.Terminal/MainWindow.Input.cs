@@ -7,6 +7,7 @@ internal sealed partial class MainWindow
     private readonly IClipboard _clipboard = clipboard ?? new WindowsClipboard();
     private char? _highSurrogate;
     private string? _notice;
+    private bool _clearNoticeOnInput;
     private int _choice;
     private int _firstPath;
     private int? _pathOffset;
@@ -47,16 +48,16 @@ internal sealed partial class MainWindow
         if (Dialog)
             return _shownDialogVersion == session.ContentVersion && HandleDialog(key);
 
-        _choice = _firstPath = 0;
-        _pathOffset = null;
         if (!char.IsLowSurrogate(key.KeyChar))
             _highSurrogate = null;
 
-        var hadNotice = _notice is not null;
-        _notice = null;
+        // Several input records can arrive before the first frame showing a rejection.
+        if (_clearNoticeOnInput)
+            _notice = null;
         var changed = Dispatch(key);
-        if (hadNotice || _notice is not null)
+        if (_clearNoticeOnInput || _notice is not null)
         {
+            _clearNoticeOnInput = false;
             _renderedContentVersion = -1;
             return true;
         }
@@ -221,7 +222,7 @@ internal sealed partial class MainWindow
             return false;
         if (!_clipboard.Copy(tab.SelectedText))
         {
-            _notice = "Cannot copy to the clipboard.";
+            _notice ??= "Cannot copy to the clipboard.";
             return false;
         }
         return cut && session.Delete(false);
@@ -231,7 +232,7 @@ internal sealed partial class MainWindow
     {
         if (_clipboard.Paste() is { } text)
             return Insert(text);
-        _notice = "Cannot read text from the clipboard.";
+        _notice ??= "Cannot read text from the clipboard.";
         return false;
     }
 }

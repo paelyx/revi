@@ -535,6 +535,39 @@ public sealed class MainWindowTests
     }
 
     [Fact]
+    public void Handle_RejectedCharacterRemainsVisibleThroughTheFirstFrameOfBatchedInput()
+    {
+        var line = new string('x', FilePreview.MaxBytes - 1);
+        using var session = Prepare(new Builder().WithFile("A", line));
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        window.Render(32, 6);
+
+        window.Handle(new('Я', ConsoleKey.Z, true, false, false));
+        window.Handle(new('a', ConsoleKey.A, false, false, false));
+        var frame = window.Render(32, 6);
+        Assert.Contains("Edit exceeds 2 MiB limit.", frame);
+        Assert.StartsWith("axx", session.DisplayedContent!.Lines[0]);
+        Assert.True(window.Handle(Key(ConsoleKey.Home)));
+        Assert.Contains("Ctrl+Q Quit", window.Render(32, 6));
+    }
+
+    [Fact]
+    public void Handle_DialogDoesNotConsumeAnUnseenEditWarning()
+    {
+        using var session = Prepare(new Builder().WithFile("A", "x"));
+        var window = new MainWindow(session, new Clipboard { Text = new string('x', FilePreview.MaxBytes) });
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local");
+        window.Handle(Key(ConsoleKey.V, ConsoleModifiers.Control));
+        window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        Assert.Contains("Unsaved changes", window.Render(32, 6));
+        window.Handle(Key(ConsoleKey.Escape));
+        window.Handle(Key(ConsoleKey.Home));
+        Assert.Contains("Edit exceeds 2 MiB limit.", window.Render(32, 6));
+    }
+
+    [Fact]
     public void Handle_OversizedPasteKeepsSelectionAndShowsReasonInNarrowWindow()
     {
         using var session = Prepare(new Builder().WithFile("A", "abc"));
@@ -1113,6 +1146,43 @@ public sealed class MainWindowTests
         Assert.Contains("Close without saving", window.Render(80, 8));
         Assert.True(window.Handle(Key(ConsoleKey.Enter)));
         Assert.True(session.ShouldQuit);
+    }
+
+    [Fact]
+    public void Handle_ReloadChangesCloseTargets_ResetsChoiceAndPathScrollBeforeAcceptingEnter()
+    {
+        const string other = "longcommonprefix-longpath-B.txt";
+        using var session = Prepare(new Builder().WithFile("A.txt", "disk").WithFile(other, "b"));
+        var window = new MainWindow(session);
+        session.OpenSelected();
+        session.Insert("local");
+        session.Editor!.SaveError = SaveError.Conflict;
+        session.FocusTree();
+        session.MoveSelection(1);
+        session.OpenSelected();
+        session.UpdateReads();
+        session.Insert("other");
+        session.SwitchTab(-1);
+        session.RequestReload();
+        session.ResolveReload(true);
+        window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        Assert.Contains("Save All", window.Render(32, 6));
+        window.Handle(Key(ConsoleKey.PageDown));
+        window.Handle(Key(ConsoleKey.Home));
+        window.Handle(Key(ConsoleKey.RightArrow));
+        var oldDialog = window.Render(32, 6);
+        Assert.Contains("longcommonprefix", oldDialog);
+        Assert.Contains("Discard All", oldDialog);
+
+        session.UpdateReads();
+        Assert.False(window.Handle(Key(ConsoleKey.Enter)));
+        Assert.Equal(other, Assert.Single(session.ClosePrompt!).Name);
+        var newDialog = window.Render(32, 6);
+        Assert.Contains("longpath-B.txt", newDialog);
+        Assert.Contains(TerminalTheme.Cursor.Start + "Save" + TerminalTheme.Cursor.End, newDialog);
+        Assert.True(window.Handle(Key(ConsoleKey.Escape)));
+        Assert.False(session.ShouldQuit);
+        Assert.True(session.Tabs[1].IsModified);
     }
 
     [Fact]

@@ -2458,6 +2458,50 @@ public sealed class ReadingSessionTests
     }
 
     [Fact]
+    public void ManualQuit_SuccessfulReloadClosesTheLastDirtyTabWithoutAnotherWrite()
+    {
+        var data = new Builder().WithFiles("A");
+        using var session = PrepareEditor(data, false);
+        StartConflictedReload(data, session);
+        var tab = session.Editor!;
+        session.Quit();
+        Assert.Same(tab, Assert.Single(session.ClosePrompt!));
+        data.FileReads[^1].Source.SetResult(new FilePreview(["fresh"], Version: "new"));
+        session.UpdateReads();
+
+        Assert.Equal(["fresh"], tab.Content!.Lines);
+        Assert.True(session.ShouldQuit);
+        Assert.Null(session.ClosePrompt);
+        Assert.Empty(session.Tabs);
+        Assert.Single(data.Writes);
+    }
+
+    [Fact]
+    public void ManualQuit_ReloadOfLastDirtyTabStillRequiresConfirmationOfOtherConflicts()
+    {
+        var data = new Builder().WithFiles("A", "B");
+        using var session = PrepareEditor(data, false);
+        session.Insert("first");
+        session.SaveActive();
+        data.FinishSave(0, SaveError.Conflict);
+        session.UpdateReads();
+        session.Undo();
+        OpenNext(data, session);
+        StartConflictedReload(data, session);
+        session.Quit();
+        Assert.Equal("B", Assert.Single(session.ClosePrompt!).Name);
+        data.FileReads[^1].Source.SetResult(new FilePreview(["fresh"], Version: "new"));
+        session.UpdateReads();
+
+        Assert.True(session.ConfirmCloseConflict);
+        Assert.Equal("A", Assert.Single(session.ClosePrompt!).Name);
+        Assert.False(session.ShouldQuit);
+        Assert.True(session.CloseWithoutSaving());
+        Assert.True(session.ShouldQuit);
+        Assert.Equal(2, data.Writes.Count);
+    }
+
+    [Fact]
     public void Reload_EditImmediatelyReleasesPendingReadAndAllowsSavingTheNewRevision()
     {
         var data = new Builder().WithFiles("A");

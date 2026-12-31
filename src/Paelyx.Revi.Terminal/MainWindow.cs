@@ -23,6 +23,7 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
     private RenderedLine[] _editorRows = [];
     private bool _hasContent;
     private bool _wasDialog;
+    private IReadOnlyList<DocumentTab>? _shownClosePrompt;
     private bool _showingNotice;
     private long _renderedTreeVersion = -1;
     private long _renderedContentVersion = -1;
@@ -70,6 +71,13 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         var right = width - left - 3;
         if (resized)
             DrawBorder(left, right);
+
+        if (_shownClosePrompt != session.ClosePrompt)
+        {
+            _shownClosePrompt = session.ClosePrompt;
+            _choice = _firstPath = 0;
+            _pathOffset = null;
+        }
 
         if (_wasDialog != Dialog)
         {
@@ -624,6 +632,7 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         if (notice is not null || _showingNotice)
         {
             _frame.Write(1, y, innerWidth, notice is null ? "" : TerminalTheme.Error + TerminalText.Clip(notice, innerWidth));
+            _clearNoticeOnInput = !Dialog && _notice is not null;
             _showingNotice = notice is not null;
             if (_showingNotice)
             {

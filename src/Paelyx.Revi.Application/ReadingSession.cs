@@ -163,6 +163,11 @@ public sealed partial class ReadingSession : IDisposable
             }
 
             tab.ApplyRead(content);
+            if (reloading && ClosePrompt?.Contains(tab) == true)
+            {
+                ClosePrompt = null;
+                ConfirmCloseConflict = false;
+            }
             if (CloseBlockedBy == tab)
                 CloseBlockedBy = null;
             var updatedPreview = Preview is { } preview && (preview.SourceTab == tab || reloading && preview.Path == tab.Path);
@@ -174,6 +179,11 @@ public sealed partial class ReadingSession : IDisposable
 
             changed = true;
         }
+
+        // Writes and reloads can both change the set of unsaved files. Closing
+        // may cancel other reads, so wait until the tab read loop has finished.
+        if (_close is not null && ClosePrompt is null)
+            changed |= FinishClose();
 
         var treeChanged = false;
         for (var i = _directoryReads.Count - 1; i >= 0; i--)
