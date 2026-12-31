@@ -472,8 +472,9 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         var editor = session.Editor;
         if (editor is not null && lines.Count > 0)
         {
-            var cell = _lineMap.Cell(lines[editor.Caret.Line], editor.Caret.Column);
-            editor.FollowCaret(Rows, textWidth - digits - 2, cell);
+            var line = lines[editor.Caret.Line];
+            var cell = _lineMap.Cell(line, editor.Caret.Column);
+            editor.FollowCaret(Rows, textWidth - digits - 2, cell, TerminalText.CaretWidth(line, editor.Caret.Column, cell));
             _cursor = (x + 1 + digits + 2 + cell - editor.FirstColumn, 1 + editor.Caret.Line - editor.FirstLine);
         }
 
@@ -547,6 +548,8 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         var heading = session.ConfirmReload ? "Discard edits and reload?" :
             session.ConfirmCloseConflict ? "File conflict" : "Unsaved changes";
         var limit = width - 2;
+        _maxPathOffset = 0;
+        _pathStep = limit / 2;
         for (var row = 0; row < Rows; row++)
         {
             var text = "";
@@ -563,10 +566,15 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             }
             else if (row == 0)
                 text = TerminalTheme.Title + TerminalText.Clip(heading, limit);
-            else if (targets is null && row == 1)
-                text = TerminalTheme.Text + TerminalText.Clip(session.ActiveTab!.Path, limit);
-            else if (targets is not null && _firstPath + row - 1 < targets.Count)
-                text = TerminalTheme.Text + TerminalText.Clip(targets[_firstPath + row - 1].Path, limit);
+            else if (_firstPath + row - 1 < (targets?.Count ?? 1))
+            {
+                var tab = targets?[_firstPath + row - 1] ?? session.ActiveTab!;
+                var last = Math.Max(0, TerminalText.Cell(tab.Path, tab.Path.Length) - limit);
+                _maxPathOffset = Math.Max(_maxPathOffset, last);
+                text = TerminalTheme.Text + (_pathOffset is { } offset
+                    ? TerminalText.Slice(tab.Path, limit, Math.Min(offset, last), out _)
+                    : TerminalText.ClipPath(tab.RelativePath, limit));
+            }
             _frame.Write(x + 1, row + 1, limit, text);
         }
     }
@@ -574,7 +582,7 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
     private string? Notice()
     {
         if (Dialog)
-            return "←→ Choose   Enter Confirm   Esc Cancel   PgUp/PgDn Files";
+            return "←→ Choose  Home Shift+←→ Path  End Names  PgUp/PgDn Files  Enter Confirm  Esc Cancel";
         if (_notice is not null)
             return _notice;
         if (session.CloseBlockedBy is { SaveError: { } blocked } failed && failed != session.Editor)
@@ -598,10 +606,7 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         var space = _width - 2 - message.Length - 2;
         if (space < 2)
             return message;
-        var cells = TerminalText.Cell(path, path.Length);
-        if (cells > space)
-            path = "…" + TerminalText.Slice(path, space - 1, cells - space + 1, out _);
-        return $"{message}  {path}";
+        return $"{message}  {TerminalText.ClipPath(path, space)}";
     }
 
     private static string SaveReason(SaveError error) => error switch

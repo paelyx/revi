@@ -6,15 +6,12 @@ public sealed partial class ReadingSession
     private readonly IFileWriter? _writer;
     private readonly TimeProvider _clock;
     private readonly WordNavigation _words = new();
-    private Reload? _reload;
 
     private sealed record Snapshot(FilePreview Content, long Revision);
     private sealed record Write(Snapshot Snapshot, Task<SaveResult> Task)
     {
         public Snapshot? Next { get; set; }
     }
-
-    private sealed record Reload(DocumentTab Tab, FilePreview? Original, Task<FilePreview> Task, CancellationTokenSource Cancellation);
 
     public EditorSettings Settings { get; }
     public DocumentTab? Editor => Focus == SessionFocus.Document && Preview is null ? ActiveTab : null;
@@ -61,7 +58,9 @@ public sealed partial class ReadingSession
         if (tab.Revision == revision)
             return true;
 
-        if (_close is { } close && close.Targets.Contains(tab) && !Settings.AutoSave)
+        if (tab.PendingReadId is not null)
+            CancelTabRead(tab);
+        if (_close is { AwaitingDecision: false } close && close.Targets.Contains(tab) && !Settings.AutoSave)
             _close = null;
 
         var needsSave = _writes.TryGetValue(tab, out var write) ? tab.Revision != write.Snapshot.Revision : tab.IsModified;
@@ -104,7 +103,7 @@ public sealed partial class ReadingSession
     private bool RequestSave(DocumentTab tab, bool explicitSave)
     {
         if (tab.Content is not { CanEdit: true } content || (!explicitSave && tab.SaveError is not null)
-            || _reload?.Tab == tab)
+            || tab.PendingReadId is not null)
             return false;
         tab.SaveDue = null;
         if (_writes.TryGetValue(tab, out var pending))
@@ -133,7 +132,13 @@ public sealed partial class ReadingSession
         foreach (var tab in _tabs)
         {
             if (tab.SaveDue is { } since && _clock.GetElapsedTime(since).TotalMilliseconds >= Settings.AutoSaveDelayMs)
-                Flush(tab);
+            {
+                // While writing, a cleared deadline makes the next save due on completion.
+                // Further typing can restart the timer without replacing an explicit request.
+                tab.SaveDue = null;
+                if (!_writes.ContainsKey(tab))
+                    Flush(tab);
+            }
 
             if (!_writes.TryGetValue(tab, out var write) || !write.Task.IsCompleted)
                 continue;
@@ -171,30 +176,6 @@ public sealed partial class ReadingSession
             }
         }
 
-        if (_reload is { Task.IsCompleted: true } reload)
-        {
-            _reload = null;
-            _pendingDirty = true;
-            reload.Cancellation.Dispose();
-            var content = ExtractFilePreview(reload.Task);
-            var tab = reload.Tab;
-            if (ReferenceEquals(tab.Content, reload.Original) && _tabs.Contains(tab))
-            {
-                if (content is { CanEdit: true })
-                {
-                    tab.ApplyRead(content);
-                    if (CloseBlockedBy == tab)
-                        CloseBlockedBy = null;
-                    if (Preview?.Path == tab.Path)
-                        Preview.ApplyRead(content);
-                }
-                else
-                    tab.SaveError = SaveError.ReloadFailed;
-                ContentVersion++;
-                changed = true;
-            }
-        }
-
         if (_close is not null && ClosePrompt is null)
             changed |= FinishClose();
         return changed;
@@ -202,7 +183,7 @@ public sealed partial class ReadingSession
 
     public bool RequestReload()
     {
-        if (Editor is not { SaveError: not null } tab || _reload is not null || _writes.ContainsKey(tab) || _close is not null)
+        if (Editor is not { SaveError: not null, PendingReadId: null } tab || _writes.ContainsKey(tab) || _close is not null)
             return false;
         CancelReveal();
         ConfirmReload = true;
@@ -217,11 +198,7 @@ public sealed partial class ReadingSession
         ConfirmReload = false;
         ContentVersion++;
         if (discard)
-        {
-            var cts = new CancellationTokenSource();
-            _reload = new(tab, tab.Content, _reader.ReadFileAsync(tab.Path, cts.Token), cts);
-            _pendingDirty = true;
-        }
+            StartTabRead(tab);
         return true;
     }
 }

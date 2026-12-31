@@ -5,26 +5,28 @@ namespace Paelyx.Revi.Application;
 
 public sealed partial class DocumentTab
 {
-    private readonly record struct Position(TextPosition Caret, TextSelection? Selection, long Revision);
+    private readonly record struct Position(TextPosition Caret, TextSelection? Selection, long Revision, int Bytes);
     private sealed record Edit(TextPosition Start, TextPosition End, string Removed, string Inserted,
         TextPosition InsertEnd, Position Before, Position After);
 
     private Stack<Edit>? _undo;
     private Stack<Edit>? _redo;
+    private LineCheckpoints? _graphemes;
     private long _nextRevision;
     internal long Revision { get; private set; }
     internal long SavedRevision { get; set; }
     public bool IsModified => Revision != SavedRevision;
+    public bool EditTooLarge { get; private set; }
     public int? PreferredColumn { get; private set; }
     public bool IsPinned { get; internal set; }
     public SaveError? SaveError { get; internal set; }
     internal string? DiskVersion { get; set; }
     internal long? SaveDue { get; set; }
 
-    public void FollowCaret(int rows, int columns, int cell)
+    public void FollowCaret(int rows, int columns, int cell, int width = 1)
     {
         FirstLine = Math.Clamp(FirstLine, Math.Max(0, Caret.Line - rows + 1), Caret.Line);
-        FirstColumn = Math.Clamp(FirstColumn, Math.Max(0, cell - columns + 1), cell);
+        FirstColumn = Math.Clamp(FirstColumn, Math.Max(0, cell - columns + Math.Min(width, columns)), cell);
     }
 
     internal bool Move(TextPosition target, bool extend, int? preferred = null)
@@ -56,9 +58,11 @@ public sealed partial class DocumentTab
             return Caret.Line == 0 ? Caret : new(Caret.Line - 1, lines[Caret.Line - 1].Length);
         if (line[column - 1] <= '~' && (column == 1 || line[column - 2] <= '~'))
             return new(Caret.Line, column - 1);
-        var index = 0;
+        var checkpoints = column > 4096 ? _graphemes ??= new() : null;
+        var index = checkpoints?.Before(line, column) ?? 0;
         while (true)
         {
+            checkpoints?.Record(index);
             var next = index + StringInfo.GetNextTextElementLength(line.AsSpan(index));
             if (next >= column)
                 return new(Caret.Line, index);
@@ -83,6 +87,7 @@ public sealed partial class DocumentTab
 
     internal bool Replace(string text, bool? deleteForward = null)
     {
+        EditTooLarge = false;
         if (Content is not { CanEdit: true } file || text.Contains('\0'))
             return false;
         var range = Selection ?? new TextSelection(Caret, deleteForward is { } forward ? Step(forward) : Caret);
@@ -111,11 +116,19 @@ public sealed partial class DocumentTab
         if (removed == text)
             return Move(end, false);
 
-        var before = new Position(Caret, Selection, Revision);
-        var insertEnd = Splice(start, end, text);
+        var bytes = file.MeasureBytes();
+        var retained = bytes - Encoding.UTF8.GetByteCount(removed);
+        var newBytes = text.Length > FilePreview.MaxBytes ? text.Length : retained + Encoding.UTF8.GetByteCount(text);
+        if (newBytes > FilePreview.MaxBytes)
+        {
+            EditTooLarge = true;
+            return false;
+        }
+        var before = new Position(Caret, Selection, Revision, bytes);
+        var insertEnd = Splice(start, end, text, newBytes);
         // Joining across a boundary can create a single grapheme, e.g. a ZWJ sequence.
         var caret = SnapForward(insertEnd);
-        var after = new Position(caret, null, ++_nextRevision);
+        var after = new Position(caret, null, ++_nextRevision, newBytes);
         (_undo ??= []).Push(new(start, end, removed, text, insertEnd, before, after));
         _redo?.Clear();
         Restore(after);
@@ -140,13 +153,13 @@ public sealed partial class DocumentTab
             return false;
         if (redo)
         {
-            Splice(edit.Start, edit.End, edit.Inserted);
+            Splice(edit.Start, edit.End, edit.Inserted, edit.After.Bytes);
             (_undo ??= []).Push(edit);
             Restore(edit.After);
         }
         else
         {
-            Splice(edit.Start, edit.InsertEnd, edit.Removed);
+            Splice(edit.Start, edit.InsertEnd, edit.Removed, edit.Before.Bytes);
             (_redo ??= []).Push(edit);
             Restore(edit.Before);
         }
@@ -155,12 +168,12 @@ public sealed partial class DocumentTab
 
     private void Restore(Position state)
     {
-        (Caret, Selection, Revision) = state;
+        (Caret, Selection, Revision, _) = state;
         PreferredColumn = null;
         _onViewChanged();
     }
 
-    private TextPosition Splice(TextPosition start, TextPosition end, string text)
+    private TextPosition Splice(TextPosition start, TextPosition end, string text, int bytes)
     {
         var file = Content!;
         var prefix = file.Lines[start.Line].AsSpan(0, start.Column);
@@ -179,7 +192,8 @@ public sealed partial class DocumentTab
         }
         var result = new TextPosition(start.Line + lines.Count, prefix.Length + rest.Length);
         lines.Add((string.Concat(prefix, rest, suffix), file.Ending(end.Line)));
-        Content = file with { Lines = EditedLines.Replace(file, start.Line, end.Line, lines) };
+        Content = file with { Lines = EditedLines.Replace(file, start.Line, end.Line, lines), Utf8ByteCount = bytes };
+        _graphemes = null;
         return result;
     }
 }

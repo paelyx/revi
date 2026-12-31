@@ -61,6 +61,12 @@ internal static class TerminalText
 
     public static int Cell(string text, int column) => Measure(text.AsSpan(0, column), int.MaxValue, out _);
 
+    public static int CaretWidth(string text, int column, int cell)
+    {
+        var rest = text.AsSpan(column);
+        return rest.IsEmpty ? 1 : Math.Max(1, ElementWidth(rest[..StringInfo.GetNextTextElementLength(rest)], cell));
+    }
+
     public static int Column(string text, int cell)
     {
         Measure(text, cell, out var column);
@@ -92,6 +98,12 @@ internal static class TerminalText
         element.Length == 1 && element[0] is >= ' ' and <= '~' ? 1 : UnicodeCalculator.GetWidth(element);
 
     public static string Clip(string text, int width) => Slice(text, width, 0, out _);
+
+    public static string ClipPath(string path, int width)
+    {
+        var cells = Cell(path, path.Length);
+        return cells <= width ? path : "…" + Slice(path, width - 1, cells - width + 1, out _);
+    }
 
     public static string Slice(string text, int width, int offset, out bool clipped,
         int selectFrom = -1, int selectTo = -1, bool editor = false, LineMap? map = null)

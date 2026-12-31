@@ -48,6 +48,8 @@ public sealed partial class DocumentTab
         DiskVersion = content.Version;
         Revision = SavedRevision = ++_nextRevision;
         _undo = _redo = null;
+        _graphemes = null;
+        EditTooLarge = false;
         Caret = default;
         FirstLine = FirstColumn = 0;
         PreferredColumn = null;

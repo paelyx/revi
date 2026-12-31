@@ -6,7 +6,6 @@ namespace Paelyx.Revi.FileSystem;
 
 public sealed class ProjectReader : IProjectReader
 {
-    private const int MaxPreviewBytes = 2 * 1024 * 1024;
     private static readonly UnicodeEncoding Utf16Le = new(false, false, true);
     private static readonly UnicodeEncoding Utf16Be = new(true, false, true);
     private static readonly UTF32Encoding Utf32Le = new(false, false, true);
@@ -67,7 +66,7 @@ public sealed class ProjectReader : IProjectReader
         {
             using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var length = stream.Length;
-            if (length > MaxPreviewBytes)
+            if (length > FilePreview.MaxBytes)
                 return new([], ReadError.TooLarge);
 
             // Limit the snapshot even if another process keeps appending to the file.
@@ -111,7 +110,7 @@ public sealed class ProjectReader : IProjectReader
                 var indexed = new Utf8Lines(data[offset..], token);
                 var version = Convert.ToHexString(SHA256.HashData(bytes));
                 return new(indexed, Version: version, HasBom: offset > 0, NewLine: indexed.NewLine,
-                    ReadOnlyReason: CheckWriteAccess(path));
+                    ReadOnlyReason: CheckWriteAccess(path)) { Utf8ByteCount = count };
             }
 
             // Decode BOM-marked UTF-16/32 on the worker.

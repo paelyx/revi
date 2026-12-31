@@ -485,6 +485,70 @@ public sealed class MainWindowTests
     }
 
     [Theory]
+    [InlineData("界", false)]
+    [InlineData("界", true)]
+    [InlineData("👩‍💻", false)]
+    [InlineData("👩‍💻", true)]
+    public void Handle_DeleteAtRightEdge_ShowsTheWholeTargetBeforeRemoval(string grapheme, bool fromRight)
+    {
+        const string prefix = "123456789012";
+        using var session = Prepare(new Builder().WithFile("A", prefix + grapheme + "Z"));
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        if (fromRight)
+        {
+            window.Handle(Key(ConsoleKey.End));
+            window.HandleRepeated(Key(ConsoleKey.LeftArrow), 2);
+        }
+        else
+            window.HandleRepeated(Key(ConsoleKey.RightArrow), prefix.Length);
+
+        var frame = window.Render(32, 6);
+        Assert.Contains(prefix[1..] + grapheme, frame);
+        Assert.Contains("\e[2;29H\e[?25h", frame);
+        Assert.True(window.Handle(Key(ConsoleKey.Delete)));
+        Assert.Equal([prefix + "Z"], session.DisplayedContent!.Lines);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Handle_RepeatedLeftCrossesGraphemeCheckpointsAndUsesTheEditedLine(bool extend)
+    {
+        var prefix = new string('Я', 5120);
+        const string tail = "👩‍💻e\u0301";
+        using var session = Prepare(new Builder().WithFile("A", prefix + tail));
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        window.Handle(Key(ConsoleKey.End));
+        var key = Key(ConsoleKey.LeftArrow, extend ? ConsoleModifiers.Shift : 0);
+        Assert.True(window.HandleRepeated(key, 3));
+        Assert.Equal(prefix.Length - 1, session.Editor!.Caret.Column);
+        Assert.Equal(extend ? "Я" + tail : "", session.Editor.SelectedText);
+        Assert.True(session.Insert("👩‍💻"));
+        Assert.True(window.HandleRepeated(Key(ConsoleKey.LeftArrow, ConsoleModifiers.Shift), 2));
+        Assert.Equal("Я👩‍💻", session.Editor.SelectedText);
+        Assert.True(session.Undo());
+        window.Handle(Key(ConsoleKey.End));
+        window.HandleRepeated(Key(ConsoleKey.LeftArrow, ConsoleModifiers.Shift), 2);
+        Assert.Equal(tail, session.Editor.SelectedText);
+    }
+
+    [Fact]
+    public void Handle_OversizedPasteKeepsSelectionAndShowsReasonInNarrowWindow()
+    {
+        using var session = Prepare(new Builder().WithFile("A", "abc"));
+        var window = new MainWindow(session, new Clipboard { Text = new string('Я', 1024 * 1024) });
+        window.Handle(Key(ConsoleKey.Enter));
+        window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Shift));
+        window.Handle(Key(ConsoleKey.V, ConsoleModifiers.Control));
+        Assert.Contains("Edit exceeds 2 MiB limit.", window.Render(32, 6));
+        Assert.Equal("a", session.Editor!.SelectedText);
+        Assert.False(session.Editor.IsModified);
+        Assert.False(session.Undo());
+    }
+
+    [Theory]
     [InlineData(1_000_000, "ABCDEFGHIX", 8)]
     [InlineData(100_000, "abcdefg界hiJK", 9)]
     public void Handle_NarrowWindowHorizontalPan_ShowsEveryCharacterAtLeastOnce(int lineCount, string firstLine, int visibleWidth)
@@ -1213,6 +1277,64 @@ public sealed class MainWindowTests
         Assert.Contains("Close without saving", window.Render(80, 8));
         window.Handle(Key(ConsoleKey.Enter));
         Assert.True(session.ShouldQuit);
+    }
+
+    [Fact]
+    public void Handle_NarrowGroupDialogShowsDistinctNamesAndScrollsFullPathsWithoutChangingChoice()
+    {
+        const string dir = "longcommonprefix-longpath";
+        var data = new Builder().WithDirectory(dir).WithChildren(dir, "file1", "file2");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        session.ExpandOrEnterSelected();
+        session.UpdateReads();
+        for (var i = 0; i < 2; i++)
+        {
+            session.MoveSelection(1);
+            session.OpenSelected();
+            session.UpdateReads();
+            session.Insert("local");
+            session.FocusTree();
+        }
+        session.Quit();
+        var dialog = window.Render(32, 7);
+        Assert.Contains("file1", dialog);
+        Assert.Contains("file2", dialog);
+        window.Handle(Key(ConsoleKey.Home));
+        Assert.Contains("longcommonprefix", window.Render(32, 7));
+        window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Shift));
+        Assert.Contains("onprefix-longpat…", window.Render(32, 7));
+        window.Handle(Key(ConsoleKey.LeftArrow, ConsoleModifiers.Shift));
+        Assert.Contains("longcommonprefix", window.Render(32, 7));
+        window.Handle(Key(ConsoleKey.End));
+        Assert.Contains("file2", window.Render(32, 7));
+        window.Handle(Key(ConsoleKey.Enter));
+        Assert.False(session.ShouldQuit);
+        Assert.NotNull(session.PendingRead);
+    }
+
+    [Fact]
+    public void Render_NarrowGroupDialogDistinguishesTheSameNameInDifferentDirectories()
+    {
+        var data = new Builder().WithDirectory("longcommonprefix-one").WithDirectory("longcommonprefix-two")
+            .WithChildren("longcommonprefix-one", "same.cs").WithChildren("longcommonprefix-two", "same.cs");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        for (var i = 0; i < 2; i++)
+        {
+            session.ExpandOrEnterSelected();
+            session.UpdateReads();
+            session.MoveSelection(1);
+            session.OpenSelected();
+            session.UpdateReads();
+            session.Insert("local");
+            session.FocusTree();
+            session.MoveSelection(1);
+        }
+        session.Quit();
+        var dialog = window.Render(32, 7);
+        Assert.Contains(Path.Combine("one", "same.cs"), dialog);
+        Assert.Contains(Path.Combine("two", "same.cs"), dialog);
     }
 
     [Fact]

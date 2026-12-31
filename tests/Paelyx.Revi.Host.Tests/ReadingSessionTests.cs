@@ -2050,6 +2050,38 @@ public sealed class ReadingSessionTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AutoSave_TypingAfterTimerExpiresDuringWrite_RestartsOnlyTheTimedRequest(bool force)
+    {
+        var data = new Builder().WithFiles("A");
+        using var session = PrepareEditor(data);
+        session.Insert("A");
+        data.Advance(1000);
+        session.UpdateReads();
+        session.Insert("B");
+        data.Advance(1000);
+        session.UpdateReads();
+        Assert.Equal(Timeout.Infinite, session.NextSaveDelay);
+        if (force)
+            Assert.True(session.SaveActive());
+        session.Insert("C");
+        data.FinishSave(0);
+        session.UpdateReads();
+        if (!force)
+        {
+            Assert.Equal(1000, session.NextSaveDelay);
+            data.Advance(999);
+            session.UpdateReads();
+            Assert.Single(data.Writes);
+            data.Advance(1);
+            session.UpdateReads();
+        }
+        Assert.Equal("ABC", data.Writes[1].Content.Lines[0]);
+        Assert.Equal(Timeout.Infinite, session.NextSaveDelay);
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void Save_ContinuedTypingOrUndoDuringWrite_PersistsLatestAndWaitsForQuit(bool undo)
@@ -2286,6 +2318,57 @@ public sealed class ReadingSessionTests
     }
 
     [Fact]
+    public void ManualQuit_WaitsForCurrentAndQueuedSavesAndOnlyListsRemainingChanges()
+    {
+        var data = new Builder().WithFiles("A", "B");
+        using var session = PrepareEditor(data, false);
+        session.Insert("a");
+        session.SaveActive();
+        session.Insert("b");
+        session.SaveActive();
+        OpenNext(data, session);
+        session.Insert("other");
+        session.Quit();
+        Assert.Null(session.ClosePrompt);
+        data.FinishSave(0);
+        session.UpdateReads();
+        Assert.Null(session.ClosePrompt);
+        data.FinishSave(1);
+        session.UpdateReads();
+        Assert.Equal("B", Assert.Single(session.ClosePrompt!).Name);
+        Assert.True(session.ResolveClose(false));
+        Assert.True(session.ShouldQuit);
+        Assert.Equal(2, data.Writes.Count);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void ManualQuit_PendingSaveRechecksCurrentRevisionAndFailure(bool keepTyping, bool fail)
+    {
+        var data = new Builder().WithFiles("A");
+        using var session = PrepareEditor(data, false);
+        session.Insert("a");
+        session.SaveActive();
+        session.Quit();
+        Assert.Null(session.ClosePrompt);
+        Assert.False(session.ShouldQuit);
+        if (keepTyping)
+            Assert.True(session.Insert("b"));
+        data.FinishSave(0, fail ? SaveError.WriteFailed : null);
+        session.UpdateReads();
+        Assert.Equal(!keepTyping && !fail, session.ShouldQuit);
+        if (keepTyping)
+            Assert.Equal("ab", Assert.Single(session.ClosePrompt!).Content!.Lines[0]);
+        else
+            Assert.Null(session.ClosePrompt);
+        if (fail)
+            Assert.Same(Assert.Single(session.Tabs), session.CloseBlockedBy);
+        Assert.Single(data.Writes);
+    }
+
+    [Fact]
     public void ManualSave_OnlyActiveTabAndCloseWaitsForPendingWriteEvenOnDiscard()
     {
         var data = new Builder().WithFiles("A", "B");
@@ -2372,6 +2455,69 @@ public sealed class ReadingSessionTests
         Assert.False(session.Editor!.IsModified);
         Assert.False(session.Undo());
         Assert.Single(data.Writes);
+    }
+
+    [Fact]
+    public void Reload_EditImmediatelyReleasesPendingReadAndAllowsSavingTheNewRevision()
+    {
+        var data = new Builder().WithFiles("A");
+        using var session = PrepareEditor(data, false);
+        StartConflictedReload(data, session);
+        var delayed = data.FileReads[^1];
+        Assert.Same(delayed.Source.Task, session.PendingRead);
+        Assert.True(session.Insert("!"));
+        Assert.True(delayed.Token.IsCancellationRequested);
+        Assert.Null(session.PendingRead);
+        Assert.True(session.SaveActive());
+        delayed.Source.SetResult(new FilePreview(["stale"], Version: "stale"));
+        data.FinishSave(1);
+        session.UpdateReads();
+        Assert.Equal(["local!"], session.DisplayedContent!.Lines);
+        Assert.False(session.Editor!.IsModified);
+        Assert.Null(session.Editor.SaveError);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Reload_AnotherFileCanRecoverWhileTheFirstReadIsStillOutstanding(bool closeFirst)
+    {
+        var data = new Builder().WithFiles("A", "B");
+        using var session = PrepareEditor(data, false);
+        StartConflictedReload(data, session);
+        var delayed = data.FileReads[^1];
+        if (closeFirst)
+        {
+            session.CloseActiveTab();
+            session.ResolveClose(false);
+            Assert.Null(session.PendingRead);
+        }
+        Assert.Equal(closeFirst, delayed.Token.IsCancellationRequested);
+        OpenNext(data, session);
+        StartConflictedReload(data, session);
+        var second = data.FileReads[^1];
+        var pending = session.PendingRead!;
+        second.Source.SetResult(new FilePreview(["fresh"], Version: "new"));
+        Assert.True(pending.IsCompleted);
+        session.UpdateReads();
+        Assert.Equal(["fresh"], session.DisplayedContent!.Lines);
+        Assert.False(session.Editor!.IsModified);
+        delayed.Source.SetResult(new FilePreview([], ReadError.NotFound));
+        session.UpdateReads();
+        Assert.Null(session.Editor.SaveError);
+        Assert.Null(session.PendingRead);
+        if (!closeFirst)
+            Assert.Equal(SaveError.ReloadFailed, session.Tabs[0].SaveError);
+    }
+
+    private static void StartConflictedReload(Builder data, ReadingSession session)
+    {
+        session.Insert("local");
+        session.SaveActive();
+        data.FinishSave(data.Writes.Count - 1, SaveError.Conflict);
+        session.UpdateReads();
+        Assert.True(session.RequestReload());
+        Assert.True(session.ResolveReload(true));
     }
 
     [Fact]

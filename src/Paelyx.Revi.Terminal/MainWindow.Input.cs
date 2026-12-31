@@ -9,6 +9,9 @@ internal sealed partial class MainWindow
     private string? _notice;
     private int _choice;
     private int _firstPath;
+    private int? _pathOffset;
+    private int _maxPathOffset;
+    private int _pathStep;
     private long _shownDialogVersion = -1;
     private bool Dialog => session.ConfirmReload || session.ClosePrompt is not null;
     private int _availableRows = int.MaxValue;
@@ -45,6 +48,7 @@ internal sealed partial class MainWindow
             return _shownDialogVersion == session.ContentVersion && HandleDialog(key);
 
         _choice = _firstPath = 0;
+        _pathOffset = null;
         if (!char.IsLowSurrogate(key.KeyChar))
             _highSurrogate = null;
 
@@ -90,6 +94,16 @@ internal sealed partial class MainWindow
         var count = session.ConfirmReload || session.ConfirmCloseConflict ? 2 : 3;
         switch (key.Key)
         {
+            case ConsoleKey.Home:
+                _pathOffset = 0;
+                break;
+            case ConsoleKey.End:
+                _pathOffset = null;
+                break;
+            case ConsoleKey.LeftArrow or ConsoleKey.RightArrow when key.Modifiers == ConsoleModifiers.Shift:
+                var delta = key.Key == ConsoleKey.LeftArrow ? -_pathStep : _pathStep;
+                _pathOffset = Math.Clamp((_pathOffset ?? _maxPathOffset) + delta, 0, _maxPathOffset);
+                break;
             case ConsoleKey.UpArrow or ConsoleKey.LeftArrow:
                 _choice = (_choice + count - 1) % count;
                 break;
@@ -97,9 +111,11 @@ internal sealed partial class MainWindow
                 _choice = (_choice + 1) % count;
                 break;
             case ConsoleKey.PageDown:
+                _pathOffset = null;
                 _firstPath = Math.Min((session.ClosePrompt?.Count ?? 1) - 1, _firstPath + Math.Max(1, Rows - 2));
                 break;
             case ConsoleKey.PageUp:
+                _pathOffset = null;
                 _firstPath = Math.Max(0, _firstPath - Math.Max(1, Rows - 2));
                 break;
             case ConsoleKey.Escape or ConsoleKey.Enter:
@@ -113,6 +129,7 @@ internal sealed partial class MainWindow
                 else
                     session.ResolveClose(_choice == 0);
                 _choice = _firstPath = 0;
+                _pathOffset = null;
                 break;
             default:
                 return false;
@@ -167,11 +184,11 @@ internal sealed partial class MainWindow
                 case ConsoleKey.Backspace or ConsoleKey.Delete:
                     return session.Delete(key.Key == ConsoleKey.Delete);
                 case ConsoleKey.Enter:
-                    return session.Insert("\n");
+                    return Insert("\n");
                 case ConsoleKey.Tab:
-                    return session.Insert("\t");
+                    return Insert("\t");
                 case ConsoleKey.Spacebar:
-                    return session.Insert(" ");
+                    return Insert(" ");
             }
         }
 
@@ -186,8 +203,16 @@ internal sealed partial class MainWindow
             return false;
         }
         if (char.IsLowSurrogate(key.KeyChar))
-            return previous.HasValue && session.Insert(new string([previous.Value, key.KeyChar]));
-        return session.Insert(key.KeyChar.ToString());
+            return previous.HasValue && Insert(new string([previous.Value, key.KeyChar]));
+        return Insert(key.KeyChar.ToString());
+    }
+
+    private bool Insert(string text)
+    {
+        var changed = session.Insert(text);
+        if (!changed && session.Editor?.EditTooLarge == true)
+            _notice = "Edit exceeds 2 MiB limit.";
+        return changed;
     }
 
     private bool Copy(DocumentTab tab, bool cut)
@@ -205,7 +230,7 @@ internal sealed partial class MainWindow
     private bool Paste()
     {
         if (_clipboard.Paste() is { } text)
-            return session.Insert(text);
+            return Insert(text);
         _notice = "Cannot read text from the clipboard.";
         return false;
     }

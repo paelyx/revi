@@ -2,7 +2,7 @@ namespace Paelyx.Revi.Application;
 
 public sealed partial class ReadingSession
 {
-    private sealed record CloseRequest(DocumentTab[] Targets, bool Quit, bool Discard = false);
+    private sealed record CloseRequest(DocumentTab[] Targets, bool Quit, bool AwaitingDecision, bool Discard = false);
     private CloseRequest? _close;
     public bool ShouldQuit { get; private set; }
     public IReadOnlyList<DocumentTab>? ClosePrompt { get; private set; }
@@ -47,18 +47,8 @@ public sealed partial class ReadingSession
             return false;
         CancelReveal();
         CloseBlockedBy = null;
-        _close = new(targets, quit);
-        if (!Settings.AutoSave)
-        {
-            var dirty = targets.Where(t => t.IsModified || _writes.ContainsKey(t)).ToArray();
-            if (dirty.Length > 0)
-            {
-                ClosePrompt = dirty;
-                ContentVersion++;
-                return true;
-            }
-        }
-        else
+        _close = new(targets, quit, AwaitingDecision: !Settings.AutoSave);
+        if (Settings.AutoSave)
         {
             foreach (var target in targets)
                 Flush(target);
@@ -73,15 +63,12 @@ public sealed partial class ReadingSession
             return false;
         var dirty = ClosePrompt;
         ClosePrompt = null;
+        _close = _close with { AwaitingDecision = false, Discard = !save };
         ContentVersion++;
         if (save)
         {
             foreach (var target in dirty)
                 RequestSave(target, explicitSave: true);
-        }
-        else
-        {
-            _close = _close with { Discard = true };
         }
         FinishClose();
         return true;
@@ -116,6 +103,21 @@ public sealed partial class ReadingSession
     private bool FinishClose(bool conflictsConfirmed = false)
     {
         var request = _close!;
+        if (request.AwaitingDecision && !conflictsConfirmed)
+        {
+            // A pending Ctrl+S may already cover this revision. Wait before listing unsaved paths.
+            foreach (var tab in request.Targets)
+                if (_writes.TryGetValue(tab, out var write) && (write.Next ?? write.Snapshot).Revision == tab.Revision)
+                    return false;
+
+            var dirty = request.Targets.Where(t => t.IsModified || _writes.ContainsKey(t)).ToArray();
+            if (dirty.Length > 0)
+            {
+                ClosePrompt = dirty;
+                ContentVersion++;
+                return true;
+            }
+        }
         List<DocumentTab>? conflicts = null;
         foreach (var tab in request.Targets)
         {
@@ -152,7 +154,6 @@ public sealed partial class ReadingSession
             if (Preview?.Path == tab.Path)
                 ClearPreview();
             CancelTabRead(tab);
-            tab.ClearPendingRead();
             var index = _tabs.IndexOf(tab);
             _tabs.RemoveAt(index);
             if (ActiveTab == tab)

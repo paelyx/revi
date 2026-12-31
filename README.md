@@ -61,6 +61,7 @@ Revi blocks editing and confirmation until you enlarge it. Ctrl+Q still exits a 
 ## Saving
 
 Revi edits completely loaded UTF-8 files up to 2 MiB, with or without a BOM.
+An edit that would exceed 2 MiB is rejected in full. The limit includes the BOM and line endings.
 Files without write access, reparse points and BOM-marked UTF-16/32 text are read-only.
 Loading, incomplete, binary, unsupported and oversized files cannot be edited.
 Revi preserves the BOM, mixed line endings and the final newline unless edited.
@@ -89,7 +90,10 @@ Correct the file and restart. Revi leaves the settings file untouched.
   Closing or quitting waits for the latest changes to the targeted files. Ordinary saves are silent.
 - **Manual.** Set `autoSave` to `false`. A `*` marks unsaved tabs. Only Ctrl+S or confirming Save
   in a close dialog writes changes. Multiple modified targets get Save All, Discard All and Cancel.
+  Revi waits for pending saves of current revisions before listing unsaved files.
   Use arrows to choose, Enter to confirm and Esc to cancel. PgUp and PgDn page through paths.
+  Long relative paths show the filename end. Press Home to see full paths from the start,
+  Shift+← or Shift+→ to scroll them and End to return to relative paths.
 
 ### If saving fails
 

@@ -146,18 +146,30 @@ public sealed partial class ReadingSession : IDisposable
                 continue;
 
             var content = ExtractFilePreview(tabRead.Task);
+            var tab = tabRead.Tab;
+            var reloading = tab.Content is not null;
+            if (reloading && content is not { CanEdit: true })
+            {
+                tab.ClearPendingRead();
+                tab.SaveError = SaveError.ReloadFailed;
+                ContentVersion++;
+                changed = true;
+                continue;
+            }
             if (content is null)
             {
-                tabRead.Tab.ClearPendingRead();
+                tab.ClearPendingRead();
                 continue;
             }
 
-            tabRead.Tab.ApplyRead(content);
-            var updatedPreview = Preview is { } preview && ReferenceEquals(preview.SourceTab, tabRead.Tab);
+            tab.ApplyRead(content);
+            if (CloseBlockedBy == tab)
+                CloseBlockedBy = null;
+            var updatedPreview = Preview is { } preview && (preview.SourceTab == tab || reloading && preview.Path == tab.Path);
             if (updatedPreview)
                 Preview!.ApplyRead(content);
 
-            if (ReferenceEquals(ActiveTab, tabRead.Tab) || updatedPreview)
+            if (ActiveTab == tab || updatedPreview || reloading)
                 ContentVersion++;
 
             changed = true;
@@ -811,8 +823,6 @@ public sealed partial class ReadingSession : IDisposable
             return;
 
         _disposed = true;
-        if (_reload is not null)
-            CancelAndDispose(_reload.Cancellation);
         CancelReveal();
         if (_rootRead is not null)
         {
@@ -858,6 +868,11 @@ public sealed partial class ReadingSession : IDisposable
             return;
         }
 
+        StartTabRead(tab);
+    }
+
+    private void StartTabRead(DocumentTab tab)
+    {
         var id = ++_nextRequestId;
         var cts = new CancellationTokenSource();
         tab.MarkLoading(id);
@@ -879,6 +894,7 @@ public sealed partial class ReadingSession : IDisposable
 
     private void CancelTabRead(DocumentTab tab)
     {
+        tab.ClearPendingRead();
         for (var i = _tabReads.Count - 1; i >= 0; i--)
         {
             if (!ReferenceEquals(_tabReads[i].Tab, tab))
@@ -1025,15 +1041,13 @@ public sealed partial class ReadingSession : IDisposable
             + (_rootRead is not null ? 1 : 0)
             + (_previewRead is not null ? 1 : 0)
             + _tabReads.Count
-            + _directoryReads.Count + _writes.Count + (_reload is null ? 0 : 1);
+            + _directoryReads.Count + _writes.Count;
 
         if (count == 0)
             return null;
 
         if (count == 1)
         {
-            if (_reload is not null)
-                return _reload.Task;
             if (_writes.Count > 0)
                 return _writes.Values.First().Task;
             if (check is not null)
@@ -1066,8 +1080,6 @@ public sealed partial class ReadingSession : IDisposable
 
         foreach (var write in _writes.Values)
             tasks[index++] = write.Task;
-        if (_reload is not null)
-            tasks[index] = _reload.Task;
         return Task.WhenAny(tasks);
     }
 

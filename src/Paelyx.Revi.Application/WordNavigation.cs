@@ -5,8 +5,7 @@ namespace Paelyx.Revi.Application;
 
 internal sealed class WordNavigation
 {
-    private string? _line;
-    private readonly List<int> _starts = [];
+    private readonly LineCheckpoints _words = new();
 
     public TextPosition Step(IReadOnlyList<string> lines, TextPosition caret, bool forward)
     {
@@ -32,17 +31,7 @@ internal sealed class WordNavigation
     {
         var indexStarts = !forward && end > 4096;
         if (indexStarts)
-        {
-            if (!ReferenceEquals(line, _line))
-            {
-                _line = line;
-                _starts.Clear();
-            }
-            var index = _starts.BinarySearch(end);
-            var before = index < 0 ? ~index : index;
-            if (before > 0)
-                start = _starts[before - 1];
-        }
+            start = _words.Before(line, end);
 
         int? lastStart = null;
         var i = start;
@@ -59,8 +48,8 @@ internal sealed class WordNavigation
 
             if (forward)
                 return i;
-            if (indexStarts && (_starts.Count == 0 || token - _starts[^1] >= 256))
-                _starts.Add(token);
+            if (indexStarts)
+                _words.Record(token);
             lastStart = token;
         }
         return lastStart;

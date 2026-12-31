@@ -290,6 +290,43 @@ public sealed class ReadingSessionIntegrationTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Edit_AtByteLimitCountsBomUtf8AndNormalizedBreaksBeforeChangingHistory(bool bom)
+    {
+        using var fixture = new Fixture();
+        var path = fixture.PathOf("a.txt");
+        var encoding = new UTF8Encoding(bom);
+        const int limit = 2 * 1024 * 1024;
+        var line = new string('x', limit - encoding.GetPreamble().Length - 5);
+        File.WriteAllText(path, "abc\r\n" + line, encoding);
+        using var session = new ReadingSession(path, new ProjectReader(), new ProjectWriter());
+        await WaitForPendingReadsAsync(session);
+        session.OpenSelected();
+        Assert.False(session.Insert("x"));
+        Assert.False(session.SaveActive());
+        Assert.False(session.Undo());
+        session.MoveCaret(new(0, 3), true);
+        Assert.False(session.Insert("Я\n"));
+        Assert.Equal("abc", session.Editor!.SelectedText);
+        Assert.True(session.Insert("界"));
+        Assert.True(session.Undo());
+        Assert.True(session.Insert("X\n"));
+        Assert.False(session.Insert("x"));
+        Assert.True(session.Undo());
+        Assert.True(session.Undo(redo: true));
+        Assert.False(session.Insert("x"));
+        session.Quit();
+        await WaitForPendingReadsAsync(session);
+        Assert.True(session.ShouldQuit);
+        Assert.Equal(limit, new FileInfo(path).Length);
+        var reopened = await new ProjectReader().ReadFileAsync(path, CancellationToken.None);
+        Assert.True(reopened.CanEdit);
+        Assert.Equal(bom, reopened.HasBom);
+        Assert.Equal(["X", "", line], reopened.Lines);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Save_LimitAndLongLines_PreservesMixedEndingsAndCanSaveAgain(bool bom)
