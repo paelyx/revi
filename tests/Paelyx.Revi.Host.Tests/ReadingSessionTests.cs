@@ -2655,6 +2655,219 @@ public sealed class ReadingSessionTests
         Assert.All(session.Tabs, tab => Assert.False(tab.IsModified));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Highlights_IgnoreSupersededPreviewEvenWhenReturningToSameSnapshot(bool fail)
+    {
+        var data = new Builder().WithFiles("A.cs", "B.cs");
+        using var session = PrepareEditor(data, lines: ["int a;"], highlighter: data);
+        session.FocusTree();
+        session.PreviewSelected();
+        Assert.Null(session.HighlightVisibleLines(5));
+        var first = Assert.Single(data.Highlights);
+        var pending = session.PendingRead;
+        session.MoveSelection(1);
+        Assert.False(first.Token.IsCancellationRequested);
+        session.PreviewSelected();
+        Assert.True(first.Token.IsCancellationRequested);
+        data.CompleteFileRead(1, "int b;");
+        session.UpdateReads();
+        session.HighlightVisibleLines(5);
+        session.MoveSelection(-1);
+        session.PreviewSelected();
+        session.HighlightVisibleLines(5);
+        Assert.Single(data.Highlights);
+
+        if (fail)
+            first.Source.SetException(new InvalidOperationException());
+        else
+            first.Source.SetResult(new(0, [[new(0, 3, HighlightKind.Comment)]]));
+        Assert.False(session.UpdateReads());
+        Assert.NotSame(pending, session.PendingRead);
+        Assert.Null(session.HighlightVisibleLines(5));
+        Assert.Equal(2, data.Highlights.Count);
+        Assert.Equal(first.Request.Snapshot, data.Highlights[1].Request.Snapshot);
+        var latest = new HighlightLines(0, [[new(0, 3, HighlightKind.Keyword)]]);
+        data.Highlights[1].Source.SetResult(latest);
+        Assert.True(session.UpdateReads());
+        Assert.Same(latest, session.HighlightVisibleLines(5));
+        Assert.Null(session.PendingRead);
+        session.MoveSelection(1);
+        Assert.Same(latest, session.HighlightVisibleLines(5));
+        session.EscapeTree();
+        Assert.Same(latest, session.HighlightVisibleLines(5));
+        Assert.Equal(2, data.FileReads.Count);
+        Assert.Empty(data.Writes);
+    }
+
+    [Fact]
+    public void Highlights_ReusesUnopenedPreviewAndRejectsLateTabResultsAfterSwitchAndReopen()
+    {
+        var data = new Builder().WithFiles("A.cs", "B.CS");
+        using var session = PrepareEditor(data, lines: ["int a;"], highlighter: data);
+        session.FocusTree();
+        session.MoveSelection(1);
+        session.PreviewSelected();
+        Assert.Null(session.HighlightVisibleLines(2));
+        Assert.Empty(data.Highlights);
+        data.CompleteFileRead(1, "int b;");
+        session.UpdateReads();
+        session.HighlightVisibleLines(2);
+        var colors = new HighlightLines(0, [[new(0, 3, HighlightKind.Keyword)]]);
+        data.Highlights[0].Source.SetResult(colors);
+        session.UpdateReads();
+        session.OpenSelected();
+        Assert.Same(colors, session.HighlightVisibleLines(2));
+        Assert.Equal(2, data.FileReads.Count);
+
+        session.SwitchTab(-1);
+        session.HighlightVisibleLines(2);
+        session.SwitchTab(1);
+        Assert.True(data.Highlights[1].Token.IsCancellationRequested);
+        session.CloseActiveTab();
+        session.OpenSelected();
+        data.CompleteFileRead(2, "int c;");
+        session.UpdateReads();
+        Assert.Null(session.HighlightVisibleLines(2));
+        data.Highlights[1].Source.SetResult(colors);
+        session.UpdateReads();
+        Assert.Null(session.HighlightVisibleLines(2));
+        Assert.NotEqual(data.Highlights[0].Request.Snapshot.DocumentId, data.Highlights[2].Request.Snapshot.DocumentId);
+        session.Dispose();
+        Assert.True(data.Highlights[2].Token.IsCancellationRequested);
+        Assert.Null(session.PendingRead);
+    }
+
+    [Fact]
+    public void Highlights_CoalesceEditsUndoAndRedoAndRecoverFromFailureWithoutRetrying()
+    {
+        var data = new Builder().WithFiles("A.cs");
+        using var session = PrepareEditor(data, lines: ["int x;"], highlighter: data);
+        session.HighlightVisibleLines(2);
+        var original = Assert.Single(data.Highlights);
+        session.Insert("//");
+        session.HighlightVisibleLines(2);
+        session.Undo();
+        session.Undo(redo: true);
+        session.HighlightVisibleLines(2);
+        Assert.True(original.Token.IsCancellationRequested);
+        original.Source.SetResult(new(0, [[new(0, 3, HighlightKind.Keyword)]]));
+        session.UpdateReads();
+        Assert.Null(session.HighlightVisibleLines(2));
+        var latest = data.Highlights[1];
+        Assert.Equal([(1L, 2L), (2L, 1L), (1L, 2L)], latest.Request.Changes.Select(c => (c.Before, c.After)));
+        Assert.Same(session.DisplayedContent, latest.Request.Snapshot.Content);
+        latest.Source.SetException(new InvalidOperationException());
+        session.UpdateReads();
+        Assert.Null(session.HighlightVisibleLines(2));
+        Assert.Null(session.PendingRead);
+        Assert.Equal(2, data.Highlights.Count);
+        Assert.True(session.Insert(" "));
+        session.HighlightVisibleLines(2);
+        Assert.True(session.SaveActive());
+        Assert.Equal("// int x;", Assert.Single(data.Writes).Content.Lines[0]);
+        data.FinishSave(0, SaveError.Conflict);
+        session.UpdateReads();
+        Assert.True(session.RequestReload());
+        Assert.True(session.ResolveReload(true));
+        session.FocusTree();
+        session.PreviewSelected();
+        data.FileReads[1].Source.SetResult(new(["return;"], Version: "new"));
+        session.UpdateReads();
+        session.HighlightVisibleLines(2);
+        data.Highlights[2].Source.SetResult(new(0, [[new(0, 9, HighlightKind.Comment)]]));
+        session.UpdateReads();
+        Assert.Null(session.HighlightVisibleLines(2));
+        Assert.Equal("return;", data.Highlights[3].Request.Snapshot.Content.Lines[0]);
+        Assert.Equal(session.ActiveTab!.Revision, data.Highlights[3].Request.Snapshot.Revision);
+        session.Quit();
+        Assert.True(session.ShouldQuit);
+        Assert.True(data.Highlights[3].Token.IsCancellationRequested);
+    }
+
+    [Fact]
+    public void Highlights_DeferredTabReadAndScrollingKeepOnlyTheLatestWindow()
+    {
+        var data = new Builder().WithFiles("A.cs");
+        using var session = new ReadingSession(data.Root, data, highlighter: data);
+        session.UpdateReads();
+        session.PreviewSelected();
+        session.HighlightVisibleLines(2);
+        Assert.Empty(data.Highlights);
+        data.CompleteFileRead(0, Enumerable.Repeat("int x;", 100).ToArray());
+        session.UpdateReads();
+        session.HighlightVisibleLines(2);
+        var first = Assert.Single(data.Highlights);
+        session.Preview!.Scroll(50, 2);
+        session.HighlightVisibleLines(2);
+        first.Source.SetResult(new(0, [[], [], [], [], [], []]));
+        session.UpdateReads();
+        Assert.Null(session.HighlightVisibleLines(2));
+        Assert.Equal(46, data.Highlights[1].Request.FirstLine);
+        session.EscapeTree();
+        session.HighlightVisibleLines(2);
+        Assert.True(data.Highlights[1].Token.IsCancellationRequested);
+        data.Highlights[1].Source.SetCanceled();
+        session.UpdateReads();
+        Assert.Equal(first.Request.Snapshot, data.Highlights[2].Request.Snapshot);
+        Assert.Equal(0, session.FirstLine);
+        Assert.Single(data.FileReads);
+    }
+
+    [Fact]
+    public void Highlights_TypingInLineCommentKeepsFollowingRowsAndLimitsPendingChanges()
+    {
+        var data = new Builder().WithFiles("A.cs");
+        using var session = PrepareEditor(data, lines: ["// note", "return 1;"], highlighter: data);
+        session.HighlightVisibleLines(2);
+        var original = new HighlightLines(0, [[new(0, 7, HighlightKind.LineComment)], [new(0, 6, HighlightKind.Keyword)]]);
+        data.Highlights[0].Source.SetResult(original);
+        session.UpdateReads();
+        session.MoveCaret(new(0, 7), false);
+        for (var i = 0; i < 200; i++)
+        {
+            session.Insert("x");
+            var current = session.HighlightVisibleLines(2)!;
+            Assert.Equal(8 + i, Assert.Single(current[0]).End);
+            Assert.True(original[1] == current[1]);
+            Assert.Null(session.PendingRead);
+        }
+
+        session.Insert("\u2028int y;");
+        Assert.Null(session.HighlightVisibleLines(2));
+        Assert.Equal(2, data.Highlights.Count);
+        Assert.InRange(data.Highlights[1].Request.Changes.Length, 1, 64);
+        Assert.Empty(data.Writes);
+        Assert.Single(data.FileReads);
+    }
+
+    [Fact]
+    public void Highlights_SynchronousFailureDoesNotInterruptSavingAndAnEditCanRetry()
+    {
+        var data = new Builder().WithFiles("A.cs");
+        using var session = PrepareEditor(data, lines: ["int x;"], highlighter: new ThrowingHighlighter());
+        session.HighlightVisibleLines(4);
+        session.UpdateReads();
+        Assert.Null(session.HighlightVisibleLines(4));
+        Assert.Null(session.PendingRead);
+        Assert.True(session.Insert("//"));
+        Assert.Null(session.HighlightVisibleLines(4));
+        Assert.NotNull(session.PendingRead);
+        session.UpdateReads();
+        session.SaveActive();
+        data.FinishSave(0);
+        session.UpdateReads();
+        Assert.False(session.ActiveTab!.IsModified);
+        Assert.Equal("//int x;", session.DisplayedContent!.Lines[0]);
+    }
+
+    private sealed class ThrowingHighlighter : ISyntaxHighlighter
+    {
+        public Task<HighlightLines> HighlightAsync(HighlightRequest request, CancellationToken token) =>
+            throw new InvalidOperationException();
+    }
+
     private static void OpenNext(Builder data, ReadingSession session)
     {
         session.FocusTree();
@@ -2664,9 +2877,10 @@ public sealed class ReadingSessionTests
         session.UpdateReads();
     }
 
-    private static ReadingSession PrepareEditor(Builder data, bool auto = true, string[]? lines = null)
+    private static ReadingSession PrepareEditor(Builder data, bool auto = true, string[]? lines = null,
+        ISyntaxHighlighter? highlighter = null)
     {
-        var session = new ReadingSession(data.Root, data, data, new(auto), data);
+        var session = new ReadingSession(data.Root, data, data, new(auto), data, highlighter);
         session.UpdateReads();
         data.FileReads[0].Source.SetResult(new FilePreview(lines ?? [""], Version: "original"));
         session.UpdateReads();
@@ -2681,8 +2895,18 @@ public sealed class ReadingSessionTests
         return session;
     }
 
-    private sealed class Builder : TimeProvider, IProjectReader, IFileWriter
+    private sealed class Builder : TimeProvider, IProjectReader, IFileWriter, ISyntaxHighlighter
     {
+        public List<(HighlightRequest Request, CancellationToken Token, TaskCompletionSource<HighlightLines> Source)>
+            Highlights { get; } = [];
+
+        public Task<HighlightLines> HighlightAsync(HighlightRequest request, CancellationToken token)
+        {
+            var source = new TaskCompletionSource<HighlightLines>();
+            Highlights.Add((request, token, source));
+            return source.Task;
+        }
+
         private long _time;
         public override long TimestampFrequency => 1000;
         public override long GetTimestamp() => _time;

@@ -149,6 +149,8 @@ public sealed partial class ReadingSession
 
         _close = null;
         ShouldQuit = request.Quit;
+        if (ShouldQuit)
+            CancelHighlight();
         foreach (var tab in request.Targets)
         {
             if (Preview?.Path == tab.Path)

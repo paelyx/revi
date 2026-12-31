@@ -1,6 +1,7 @@
 using System.Text;
 using Paelyx.Revi.Application;
 using Paelyx.Revi.FileSystem;
+using Paelyx.Revi.Highlighting;
 using Paelyx.Revi.Host;
 using Xunit;
 
@@ -526,6 +527,134 @@ public sealed class ReadingSessionIntegrationTests
         using var reopened = new ReadingSession(path, new ProjectReader());
         await WaitForPendingReadsAsync(reopened);
         Assert.Equal("third fragmenT", reopened.DisplayedContent!.Lines[2]);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task Highlighting_PreviewUsesLiveEditsAcrossUndoRedoAndSave(bool auto, bool conflict)
+    {
+        const string original = "\"original\"\r\nreturn 0;\n// end\r";
+        using var fixture = new Fixture().WithFile("a.cs", original).WithFile("b.cs", "int b;");
+        var path = fixture.PathOf("a.cs");
+        var writer = new DelayedWriter();
+        using var session = new ReadingSession(path, new ProjectReader(), writer, new(auto, 60000),
+            highlighter: new CSharpHighlighter());
+        await WaitForPendingReadsAsync(session);
+        session.OpenSelected();
+        var tab = session.Editor!;
+        var before = await HighlightAsync(session);
+        Assert.Equal(HighlightKind.StringLiteral, Assert.Single(before[0]).Kind);
+        session.MoveCaret(new(0, 10), true);
+        session.Insert("// changed");
+        Assert.True(session.Undo());
+        Assert.Equal(HighlightKind.StringLiteral, Assert.Single((await HighlightAsync(session))[0]).Kind);
+        Assert.True(session.Undo(redo: true));
+        session.Insert(" pasted");
+        session.MoveHorizontal(false, true);
+        tab.FollowCaret(4, 6, 16);
+        var state = (tab.Caret, tab.Selection, tab.FirstColumn);
+        var colors = await HighlightAsync(session);
+        Assert.Equal(new HighlightSpan(0, 17, HighlightKind.LineComment), Assert.Single(colors[0]));
+        Assert.Equal(HighlightKind.Keyword, colors[1][0].Kind);
+        session.FocusTree();
+        Assert.Equal(auto ? 1 : 0, writer.Count);
+        session.PreviewSelected();
+        Assert.Same(colors, session.HighlightVisibleLines(4));
+        Assert.Equal(0, session.FirstColumn);
+        session.MoveSelection(1);
+        Assert.Same(tab.Content, session.DisplayedContent);
+        Assert.Equal("// changed pasted", session.DisplayedContent!.Lines[0]);
+        Assert.Equal(Encoding.UTF8.GetBytes(original), File.ReadAllBytes(path));
+        session.EscapeTree();
+        Assert.Equal(state, (tab.Caret, tab.Selection, tab.FirstColumn));
+        Assert.Same(colors, session.HighlightVisibleLines(4));
+
+        if (conflict)
+            File.WriteAllText(path, "external");
+        writer.Release.SetResult();
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(conflict ? SaveError.Conflict : null, tab.SaveError);
+        session.FocusTree();
+        session.OpenSelected();
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(HighlightKind.Keyword, (await HighlightAsync(session))[0][0].Kind);
+        session.FocusTree();
+        session.MoveSelection(-1);
+        session.PreviewSelected();
+        Assert.Equal(HighlightKind.LineComment, Assert.Single((await HighlightAsync(session))[0]).Kind);
+        session.EscapeTree();
+        Assert.Equal("int b;", session.DisplayedContent!.Lines[0]);
+        Assert.Equal(HighlightKind.Keyword, (await HighlightAsync(session))[0][0].Kind);
+        var expected = conflict ? "external" : auto ? "// changed pasted\r\nreturn 0;\n// end\r" : original;
+        Assert.Equal(Encoding.UTF8.GetBytes(expected), File.ReadAllBytes(path));
+        Assert.Equal(auto ? 1 : 0, writer.Count);
+    }
+
+    [Theory]
+    [InlineData("a.CS", "near", true)]
+    [InlineData("a.cs", "large", false)]
+    [InlineData("a.cs", "empty", false)]
+    [InlineData("a.cs", "binary", false)]
+    [InlineData("a.cs", "invalid", false)]
+    [InlineData("a.cs", "read-only", true)]
+    [InlineData("a.cs", "broken", true)]
+    [InlineData("a.txt", "plain", false)]
+    public async Task Highlighting_RespectsReadLimitsAndPreservesOriginalBytes(string name, string kind, bool expected)
+    {
+        using var fixture = new Fixture().WithFile("00.md", "start").WithFile(name, "");
+        var path = fixture.PathOf(name);
+        var bytes = kind switch
+        {
+            "near" => Encoding.UTF8.GetBytes("int x;\r\n//" + new string('a', FilePreview.MaxBytes - 10)),
+            "large" => new byte[FilePreview.MaxBytes + 1],
+            "empty" => [],
+            "binary" => [0, 1, 2],
+            "invalid" => [255, 254, 255],
+            "broken" => "int x = \"unfinished"u8.ToArray(),
+            _ => "\uFEFFint x;\u2028int y;\r\nreturn;\n"u8.ToArray()
+        };
+        File.WriteAllBytes(path, bytes);
+        if (kind == "read-only")
+            File.SetAttributes(path, FileAttributes.ReadOnly);
+        try
+        {
+            using var session = new ReadingSession(fixture.PathOf("00.md"), new ProjectReader(), new ProjectWriter(),
+                highlighter: new CSharpHighlighter());
+            await WaitForPendingReadsAsync(session);
+            session.MoveSelection(1);
+            Assert.Equal(name, session.Selected!.Name);
+            session.PreviewSelected();
+            await WaitForPendingReadsAsync(session);
+            Assert.Null(session.HighlightVisibleLines(4));
+            Assert.Equal(expected, session.PendingRead is not null);
+            if (expected)
+            {
+                var colors = await HighlightAsync(session);
+                Assert.Equal(new HighlightSpan(0, 3, HighlightKind.Keyword), colors[0][0]);
+                session.OpenSelected();
+                Assert.Same(colors, session.HighlightVisibleLines(4));
+                if (kind == "read-only")
+                {
+                    Assert.Equal(HighlightKind.Keyword, colors[1][0].Kind);
+                    Assert.False(session.Insert("change"));
+                }
+            }
+            Assert.Equal(bytes, File.ReadAllBytes(path));
+        }
+        finally
+        {
+            if (kind == "read-only")
+                File.SetAttributes(path, FileAttributes.Normal);
+        }
+    }
+
+    private static async Task<HighlightLines> HighlightAsync(ReadingSession session)
+    {
+        session.HighlightVisibleLines(4);
+        await WaitForPendingReadsAsync(session);
+        return Assert.IsType<HighlightLines>(session.HighlightVisibleLines(4));
     }
 
     private sealed class DelayedWriter : IFileWriter

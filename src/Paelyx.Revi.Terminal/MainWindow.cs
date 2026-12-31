@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Text;
 using Paelyx.Revi.Application;
@@ -19,7 +20,8 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
     private readonly List<(DocumentTab Tab, string Suffix)> _tabBarTabs = [];
     private long? _loadingAt;
     // Retain a bounded set of rendered rows for vertical movement and edits elsewhere on screen.
-    private readonly record struct RenderedLine(int Index, int Digits, int Offset, int From, int To, string Text, string Output);
+    private readonly record struct RenderedLine(int Index, int Digits, int Offset, int From, int To, string Text,
+        ImmutableArray<HighlightSpan> Spans, string BaseColor, string Output);
     private RenderedLine[] _editorRows = [];
     private bool _hasContent;
     private bool _wasDialog;
@@ -486,6 +488,8 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             _cursor = (x + 1 + digits + 2 + cell - editor.FirstColumn, 1 + editor.Caret.Line - editor.FirstLine);
         }
 
+        var baseColor = session.IsCSharp ? TerminalTheme.Code : TerminalTheme.Text;
+        var colors = message is null ? session.HighlightVisibleLines(Rows - startRow) : null;
         for (var row = startRow; row < Rows; row++)
         {
             var bodyRow = row - startRow;
@@ -511,9 +515,10 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
                         to = index == range.End.Line ? range.End.Column : int.MaxValue;
                     }
                     var source = lines[index];
+                    var spans = colors?[index] ?? [];
                     if (editor is null)
                     {
-                        lineText = FormatLine(source, index, textWidth, digits, from, to, false);
+                        lineText = FormatLine(source, index, textWidth, digits, from, to, false, spans, baseColor);
                     }
                     else
                     {
@@ -521,25 +526,28 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
                             _editorRows = new RenderedLine[2 * Rows];
                         ref var cached = ref _editorRows[index % _editorRows.Length];
                         if (cached.Index != index || cached.Digits != digits || cached.Offset != session.FirstColumn
-                            || cached.From != from || cached.To != to || cached.Text != source)
+                            || cached.From != from || cached.To != to || cached.Text != source || cached.Spans != spans
+                            || cached.BaseColor != baseColor)
                         {
-                            cached = new(index, digits, session.FirstColumn, from, to, source,
-                                FormatLine(source, index, textWidth, digits, from, to, true));
+                            cached = new(index, digits, session.FirstColumn, from, to, source, spans, baseColor,
+                                FormatLine(source, index, textWidth, digits, from, to, true, spans, baseColor));
                         }
                         lineText = cached.Output;
                     }
                 }
             }
 
-            _frame.Write(x + 1, row + 1, textWidth, lineText);
+            _frame.Write(x + 1, row + 1, textWidth, lineText, code: baseColor == TerminalTheme.Code);
         }
     }
 
-    private string FormatLine(string source, int index, int width, int digits, int from, int to, bool editor)
+    private string FormatLine(string source, int index, int width, int digits, int from, int to, bool editor,
+        ImmutableArray<HighlightSpan> spans, string baseColor)
     {
         var number = (index + 1).ToString(CultureInfo.InvariantCulture).PadLeft(digits);
-        var text = TerminalText.Slice(source, width - digits - 2, session.FirstColumn, out _, from, to, editor, _lineMap);
-        return $"{TerminalTheme.Muted}{number}  {TerminalTheme.Text}{text}";
+        var text = TerminalText.Slice(source, width - digits - 2, session.FirstColumn, out _, from, to, editor,
+            _lineMap, spans.AsSpan(), baseColor);
+        return $"{TerminalTheme.Muted}{number}  {baseColor}{text}";
     }
 
     private void DrawDialog(int x, int width)

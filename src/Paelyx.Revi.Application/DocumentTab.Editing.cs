@@ -13,6 +13,7 @@ public sealed partial class DocumentTab
     private Stack<Edit>? _redo;
     private LineCheckpoints? _graphemes;
     private long _nextRevision;
+    internal DocumentChange LastChange { get; private set; }
     internal long Revision { get; private set; }
     internal long SavedRevision { get; set; }
     public bool IsModified => Revision != SavedRevision;
@@ -125,10 +126,10 @@ public sealed partial class DocumentTab
             return false;
         }
         var before = new Position(Caret, Selection, Revision, bytes);
-        var insertEnd = Splice(start, end, text, newBytes);
+        var insertEnd = Splice(start, end, text, newBytes, ++_nextRevision);
         // Joining across a boundary can create a single grapheme, e.g. a ZWJ sequence.
         var caret = SnapForward(insertEnd);
-        var after = new Position(caret, null, ++_nextRevision, newBytes);
+        var after = new Position(caret, null, _nextRevision, newBytes);
         (_undo ??= []).Push(new(start, end, removed, text, insertEnd, before, after));
         _redo?.Clear();
         Restore(after);
@@ -153,13 +154,13 @@ public sealed partial class DocumentTab
             return false;
         if (redo)
         {
-            Splice(edit.Start, edit.End, edit.Inserted, edit.After.Bytes);
+            Splice(edit.Start, edit.End, edit.Inserted, edit.After.Bytes, edit.After.Revision);
             (_undo ??= []).Push(edit);
             Restore(edit.After);
         }
         else
         {
-            Splice(edit.Start, edit.InsertEnd, edit.Removed, edit.Before.Bytes);
+            Splice(edit.Start, edit.InsertEnd, edit.Removed, edit.Before.Bytes, edit.Before.Revision);
             (_redo ??= []).Push(edit);
             Restore(edit.Before);
         }
@@ -173,7 +174,7 @@ public sealed partial class DocumentTab
         _onViewChanged();
     }
 
-    private TextPosition Splice(TextPosition start, TextPosition end, string text, int bytes)
+    private TextPosition Splice(TextPosition start, TextPosition end, string text, int bytes, long revision)
     {
         var file = Content!;
         var prefix = file.Lines[start.Line].AsSpan(0, start.Column);
@@ -193,6 +194,7 @@ public sealed partial class DocumentTab
         var result = new TextPosition(start.Line + lines.Count, prefix.Length + rest.Length);
         lines.Add((string.Concat(prefix, rest, suffix), file.Ending(end.Line)));
         Content = file with { Lines = EditedLines.Replace(file, start.Line, end.Line, lines), Utf8ByteCount = bytes };
+        LastChange = new(Revision, revision, start, end, text, result.Line - end.Line);
         _graphemes = null;
         return result;
     }

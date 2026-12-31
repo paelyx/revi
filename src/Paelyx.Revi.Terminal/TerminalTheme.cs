@@ -1,3 +1,5 @@
+using Paelyx.Revi.Application;
+
 namespace Paelyx.Revi.Terminal;
 
 internal static class TerminalTheme
@@ -11,6 +13,19 @@ internal static class TerminalTheme
     public const string Directory = "\e[38;2;214;201;144m";
     public const string Muted = "\e[38;2;146;150;166m";
     public const string Error = "\e[38;2;228;104;118m";
+
+    public const string Code = "\e[38;2;188;190;196m";
+
+    public static string Foreground(HighlightKind kind) => kind switch
+    {
+        HighlightKind.Keyword or HighlightKind.Directive => "\e[38;2;207;142;109m",
+        HighlightKind.Comment or HighlightKind.LineComment => "\e[38;2;122;126;133m",
+        HighlightKind.StringLiteral or HighlightKind.Character => "\e[38;2;106;171;115m",
+        HighlightKind.Number => "\e[38;2;42;172;184m",
+        HighlightKind.Method => "\e[38;2;87;170;247m",
+        HighlightKind.Member => "\e[38;2;199;125;187m",
+        _ => Code
+    };
 
     private static readonly bool UseMasks = Environment.GetEnvironmentVariable("TERM_PROGRAM") == "WezTerm";
     private static readonly string Left = UseMasks ? Mask("EdgeLeft.png") : "\uE0B6";

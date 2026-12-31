@@ -7,24 +7,24 @@ public sealed class DocumentPreview
     internal DocumentPreview(
         string path,
         string relativePath,
-        FilePreview? content,
         DocumentTab? sourceTab,
         Action onViewChanged)
     {
         Path = path;
         RelativePath = relativePath;
-        Content = content;
         SourceTab = sourceTab;
         _onViewChanged = onViewChanged;
     }
 
     public string Path { get; }
     public string RelativePath { get; }
-    public FilePreview? Content { get; private set; }
+    private DocumentSnapshot? _snapshot;
+    internal DocumentSnapshot? Snapshot => SourceTab?.Snapshot ?? _snapshot;
+    public FilePreview? Content => Snapshot?.Content;
     public int FirstLine { get; private set; }
 
     internal long? PendingReadId { get; private set; }
-    internal DocumentTab? SourceTab { get; private set; }
+    internal DocumentTab? SourceTab { get; }
 
     public bool Scroll(int delta, int rows)
     {
@@ -42,8 +42,7 @@ public sealed class DocumentPreview
 
     internal void ApplyRead(FilePreview content)
     {
-        Content = content;
         PendingReadId = null;
-        SourceTab = null;
+        _snapshot = new(Guid.NewGuid(), 1, content);
     }
 }
