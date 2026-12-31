@@ -1,6 +1,6 @@
 namespace Paelyx.Revi.Application;
 
-public sealed class ReadingSession : IDisposable
+public sealed partial class ReadingSession : IDisposable
 {
     private readonly IProjectReader _reader;
     private readonly List<TreeNode> _rootNodes = [];
@@ -19,10 +19,14 @@ public sealed class ReadingSession : IDisposable
     private long _nextRequestId;
     private bool _disposed;
 
-    public ReadingSession(string startPath, IProjectReader reader)
+    public ReadingSession(string startPath, IProjectReader reader, IFileWriter? writer = null,
+        EditorSettings? settings = null, TimeProvider? clock = null)
     {
         ArgumentNullException.ThrowIfNull(reader);
         _reader = reader;
+        _writer = writer;
+        Settings = settings ?? new EditorSettings();
+        _clock = clock ?? TimeProvider.System;
         Root = startPath;
 
         var cts = new CancellationTokenSource();
@@ -44,7 +48,7 @@ public sealed class ReadingSession : IDisposable
     public DocumentPreview? Preview { get; private set; }
     public FilePreview? DisplayedContent => Preview is not null ? Preview.Content : ActiveTab?.Content;
     public int FirstLine => Preview?.FirstLine ?? ActiveTab?.FirstLine ?? 0;
-    public int FirstColumn => Preview?.FirstColumn ?? ActiveTab?.FirstColumn ?? 0;
+    public int FirstColumn => Preview is null ? ActiveTab?.FirstColumn ?? 0 : 0;
     public long TreeVersion { get; private set; }
     public long ContentVersion { get; private set; }
 
@@ -66,7 +70,7 @@ public sealed class ReadingSession : IDisposable
     // discard stale directory, tab and preview results, including errors.
     public bool UpdateReads()
     {
-        var changed = false;
+        var changed = UpdateWrites();
 
         if (_rootRead is { Task.IsCompleted: true } rootRead)
         {
@@ -142,22 +146,44 @@ public sealed class ReadingSession : IDisposable
                 continue;
 
             var content = ExtractFilePreview(tabRead.Task);
+            var tab = tabRead.Tab;
+            var reloading = tab.Content is not null;
+            if (reloading && content is not { CanEdit: true })
+            {
+                tab.ClearPendingRead();
+                tab.SaveError = SaveError.ReloadFailed;
+                ContentVersion++;
+                changed = true;
+                continue;
+            }
             if (content is null)
             {
-                tabRead.Tab.ClearPendingRead();
+                tab.ClearPendingRead();
                 continue;
             }
 
-            tabRead.Tab.ApplyRead(content);
-            var updatedPreview = Preview is { } preview && ReferenceEquals(preview.SourceTab, tabRead.Tab);
+            tab.ApplyRead(content);
+            if (reloading && ClosePrompt?.Contains(tab) == true)
+            {
+                ClosePrompt = null;
+                ConfirmCloseConflict = false;
+            }
+            if (CloseBlockedBy == tab)
+                CloseBlockedBy = null;
+            var updatedPreview = Preview is { } preview && (preview.SourceTab == tab || reloading && preview.Path == tab.Path);
             if (updatedPreview)
                 Preview!.ApplyRead(content);
 
-            if (ReferenceEquals(ActiveTab, tabRead.Tab) || updatedPreview)
+            if (ActiveTab == tab || updatedPreview || reloading)
                 ContentVersion++;
 
             changed = true;
         }
+
+        // Writes and reloads can both change the set of unsaved files. Closing
+        // may cancel other reads, so wait until the tab read loop has finished.
+        if (_close is not null && ClosePrompt is null)
+            changed |= FinishClose();
 
         var treeChanged = false;
         for (var i = _directoryReads.Count - 1; i >= 0; i--)
@@ -502,6 +528,8 @@ public sealed class ReadingSession : IDisposable
             return;
         }
 
+        if (Focus == SessionFocus.Document)
+            Flush(tab);
         if (ClearPreview() || Focus != SessionFocus.Tree)
             ContentVersion++;
         SelectedIndex = target.RowIndex;
@@ -568,6 +596,7 @@ public sealed class ReadingSession : IDisposable
         if (Focus == SessionFocus.Tree)
             return false;
 
+        Flush(ActiveTab);
         Focus = SessionFocus.Tree;
         TreeVersion++;
         ContentVersion++;
@@ -744,6 +773,10 @@ public sealed class ReadingSession : IDisposable
         if (node.Entry.IsDirectory)
             return node.IsExpanded ? CollapseOrMoveToParent() : ExpandOrEnterSelected();
 
+        if (_close is not null)
+            return false;
+        if (ActiveTab?.Path != node.Entry.Path)
+            Flush(ActiveTab);
         var previousPreview = Preview;
         ClearPreview();
         OpenTabForNode(node, previousPreview);
@@ -765,44 +798,12 @@ public sealed class ReadingSession : IDisposable
 
         var nextIndex = (currentIndex + Math.Sign(direction) + _tabs.Count) % _tabs.Count;
         ClearPreview();
+        Flush(ActiveTab);
         ActiveTab = _tabs[nextIndex];
         if (Focus != SessionFocus.Document)
         {
             Focus = SessionFocus.Document;
             TreeVersion++;
-        }
-
-        ContentVersion++;
-        return true;
-    }
-
-    public bool CloseActiveTab()
-    {
-        CancelReveal();
-        if (ActiveTab is not { } tab || tab.IsModified)
-            return false;
-
-        var index = _tabs.IndexOf(tab);
-        if (index < 0)
-            return false;
-
-        CancelTabRead(tab);
-        tab.ClearPendingRead();
-        ClearPreview();
-        _tabs.RemoveAt(index);
-
-        if (_tabs.Count == 0)
-        {
-            ActiveTab = null;
-            if (Focus != SessionFocus.Tree)
-            {
-                Focus = SessionFocus.Tree;
-                TreeVersion++;
-            }
-        }
-        else
-        {
-            ActiveTab = _tabs[index < _tabs.Count ? index : index - 1];
         }
 
         ContentVersion++;
@@ -824,30 +825,6 @@ public sealed class ReadingSession : IDisposable
             ContentVersion++;
 
         return changed;
-    }
-
-    public bool Scroll(int delta, int rows)
-    {
-        CancelReveal();
-        if (Preview is not null)
-            return Preview.Scroll(delta, rows);
-
-        if (ActiveTab is not null)
-            return ActiveTab.Scroll(delta, rows);
-
-        return false;
-    }
-
-    public bool ScrollHorizontally(int columns)
-    {
-        CancelReveal();
-        if (Preview is not null)
-            return Preview.ScrollHorizontally(columns);
-
-        if (ActiveTab is not null)
-            return ActiveTab.ScrollHorizontally(columns);
-
-        return false;
     }
 
     public void Dispose()
@@ -901,6 +878,11 @@ public sealed class ReadingSession : IDisposable
             return;
         }
 
+        StartTabRead(tab);
+    }
+
+    private void StartTabRead(DocumentTab tab)
+    {
         var id = ++_nextRequestId;
         var cts = new CancellationTokenSource();
         tab.MarkLoading(id);
@@ -922,6 +904,7 @@ public sealed class ReadingSession : IDisposable
 
     private void CancelTabRead(DocumentTab tab)
     {
+        tab.ClearPendingRead();
         for (var i = _tabReads.Count - 1; i >= 0; i--)
         {
             if (!ReferenceEquals(_tabReads[i].Tab, tab))
@@ -1068,13 +1051,15 @@ public sealed class ReadingSession : IDisposable
             + (_rootRead is not null ? 1 : 0)
             + (_previewRead is not null ? 1 : 0)
             + _tabReads.Count
-            + _directoryReads.Count;
+            + _directoryReads.Count + _writes.Count;
 
         if (count == 0)
             return null;
 
         if (count == 1)
         {
+            if (_writes.Count > 0)
+                return _writes.Values.First().Task;
             if (check is not null)
                 return check.Task;
             if (refresh is not null)
@@ -1103,6 +1088,8 @@ public sealed class ReadingSession : IDisposable
         for (var i = 0; i < _directoryReads.Count; i++)
             tasks[index++] = _directoryReads[i].Task;
 
+        foreach (var write in _writes.Values)
+            tasks[index++] = write.Task;
         return Task.WhenAny(tasks);
     }
 

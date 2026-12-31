@@ -5,57 +5,36 @@ using Wcwidth;
 
 namespace Paelyx.Revi.Terminal;
 
-internal sealed class MainWindow(ReadingSession session)
+internal sealed partial class MainWindow(ReadingSession session, IClipboard? clipboard = null)
 {
     private readonly AnsiFrame _frame = new();
+    private readonly TerminalText.LineMap _lineMap = new();
+    private (int X, int Y)? _cursor;
     private int _width;
     private int _height;
     private int _treeFirst;
-    private bool _canScrollRight;
-    private (long ContentVersion, int FirstLine, int FirstColumn, int Width, int Height)? _canScrollRightKey;
     private int _tabBarWidth = -1;
     private SessionFocus _tabBarFocus;
     private DocumentTab? _tabBarActiveTab;
-    private readonly List<(DocumentTab Tab, bool IsModified)> _tabBarTabs = [];
+    private readonly List<(DocumentTab Tab, string Suffix)> _tabBarTabs = [];
     private long? _loadingAt;
+    // Retain a bounded set of rendered rows for vertical movement and edits elsewhere on screen.
+    private readonly record struct RenderedLine(int Index, int Digits, int Offset, int From, int To, string Text, string Output);
+    private RenderedLine[] _editorRows = [];
     private bool _hasContent;
+    private bool _wasDialog;
+    private IReadOnlyList<DocumentTab>? _shownClosePrompt;
+    private bool _showingNotice;
     private long _renderedTreeVersion = -1;
     private long _renderedContentVersion = -1;
 
     private int Rows => Math.Max(1, _height - 3);
-    private int ContentRows => session.Preview is not null ? Math.Max(1, Rows - 1) : Rows;
-
-    public bool Handle(ConsoleKeyInfo key)
-    {
-        if (key is { Key: ConsoleKey.F1, Modifiers: ConsoleModifiers.Alt })
-            return session.RevealActiveFile();
-
-        if (key is { Key: ConsoleKey.D1, Modifiers: ConsoleModifiers.Alt })
-            return session.FocusTree();
-
-        if (key is { Key: ConsoleKey.X, Modifiers: ConsoleModifiers.Alt })
-            return session.CloseActiveTab();
-
-        if (key.Modifiers == (ConsoleModifiers.Control | ConsoleModifiers.Alt))
-        {
-            return key.Key switch
-            {
-                ConsoleKey.LeftArrow => session.SwitchTab(-1),
-                ConsoleKey.RightArrow => session.SwitchTab(1),
-                _ => false
-            };
-        }
-
-        if (session.Focus == SessionFocus.Tree)
-            return HandleTree(key);
-
-        return HandleDocument(key);
-    }
-
     public int NextRefresh(long now) => _loadingAt is { } due ? (int)Math.Max(0, due - now) : Timeout.Infinite;
 
     public string Render(int width, int height, long now = 0, bool changed = true)
     {
+        _availableRows = int.MaxValue;
+        ObserveSize(width, height);
         var resized = (_width, _height) != (width, height);
         // Navigation at a boundary can clear the reveal status without moving the cursor.
         if (!changed && !resized && _renderedTreeVersion == session.TreeVersion && NextRefresh(now) != 0)
@@ -68,22 +47,23 @@ internal sealed class MainWindow(ReadingSession session)
             session.Preview?.Scroll(0, Math.Max(1, Rows - 1));
             _loadingAt = null;
             _hasContent = false;
-            _canScrollRight = false;
-            _canScrollRightKey = null;
             _tabBarWidth = -1;
             _renderedTreeVersion = -1;
             _renderedContentVersion = -1;
+            _editorRows = [];
             _frame.Clear();
         }
 
-        if (width < 32 || height < 4)
+        if (InputBlocked)
         {
-            _canScrollRight = false;
-            _canScrollRightKey = null;
+            _loadingAt = null;
+            _shownDialogVersion = -1;
+            _cursor = null;
             _tabBarWidth = -1;
             _renderedTreeVersion = -1;
             _renderedContentVersion = -1;
-            _frame.Write(0, 0, width, TerminalTheme.Text + TerminalText.Clip("Ctrl+Q Quit", width));
+            var hint = Dialog || session.CloseBlockedBy is not null ? "Resize to continue" : "Ctrl+Q Quit";
+            _frame.Write(0, 0, width, TerminalTheme.Text + TerminalText.Clip(hint, width));
             return _frame.Flush();
         }
 
@@ -91,6 +71,21 @@ internal sealed class MainWindow(ReadingSession session)
         var right = width - left - 3;
         if (resized)
             DrawBorder(left, right);
+
+        if (_shownClosePrompt != session.ClosePrompt)
+        {
+            _shownClosePrompt = session.ClosePrompt;
+            _choice = _firstPath = 0;
+            _pathOffset = null;
+        }
+
+        if (_wasDialog != Dialog)
+        {
+            _wasDialog = Dialog;
+            _tabBarWidth = -1;
+            _renderedTreeVersion = -1;
+            _hasContent = false;
+        }
 
         if (resized || _renderedTreeVersion != session.TreeVersion)
         {
@@ -100,11 +95,11 @@ internal sealed class MainWindow(ReadingSession session)
         }
 
         if (!resized && _renderedContentVersion == session.ContentVersion && _loadingAt is null)
-            return _frame.Flush();
+            return _frame.Flush(_cursor);
 
         // Move the selection immediately. Keep the last complete content and its
         // own header together until the next read is ready or a slow read needs feedback.
-        var isPendingContent = session.DirectoryError is null
+        var isPendingContent = !Dialog && session.DirectoryError is null
             && !session.IsLoadingDirectory
             && (session.Preview is { Content: null }
                 || (session.Preview is null && session.ActiveTab is { Content: null }));
@@ -119,10 +114,14 @@ internal sealed class MainWindow(ReadingSession session)
         _loadingAt = null;
         _renderedContentVersion = session.ContentVersion;
         _hasContent = session.DisplayedContent is { Error: null, Lines.Count: > 0 };
+        _cursor = null;
         DrawTabs(left + 2, right);
-        DrawContent(left + 2, right);
+        if (Dialog)
+            DrawDialog(left + 2, right);
+        else
+            DrawContent(left + 2, right);
         DrawStatus(width, height - 1);
-        return _frame.Flush();
+        return _frame.Flush(_cursor);
     }
 
     private bool HandleTree(ConsoleKeyInfo key)
@@ -153,75 +152,6 @@ internal sealed class MainWindow(ReadingSession session)
             ConsoleKey.PageDown => session.MoveSelectionBy(Rows),
             _ => false
         };
-    }
-
-    private bool HandleDocument(ConsoleKeyInfo key)
-    {
-        if (key.Modifiers != 0)
-            return false;
-
-        return key.Key switch
-        {
-            ConsoleKey.UpArrow => session.Scroll(-1, ContentRows),
-            ConsoleKey.DownArrow => session.Scroll(1, ContentRows),
-            ConsoleKey.PageUp => session.Scroll(-ContentRows, ContentRows),
-            ConsoleKey.PageDown => session.Scroll(ContentRows, ContentRows),
-            ConsoleKey.LeftArrow => session.ScrollHorizontally(session.FirstColumn > 0 ? -HorizontalStep() : 0),
-            ConsoleKey.RightArrow => session.ScrollHorizontally(CanScrollRight() ? HorizontalStep() : 0),
-            _ => false
-        };
-    }
-
-    private int HorizontalStep()
-    {
-        if (_width < 32 || _height < 4 || session.DisplayedContent is not { Error: null, Lines.Count: > 0 } content)
-            return 8;
-
-        return Math.Clamp(VisibleTextWidth(content.Lines.Count) - 2, 1, 8);
-    }
-
-    private int VisibleTextWidth(int lineCount)
-    {
-        var left = Math.Max(10, _width / 5);
-        var textWidth = _width - left - 5;
-        var digits = Math.Max(2, lineCount.ToString(CultureInfo.InvariantCulture).Length);
-        return textWidth - digits - 2;
-    }
-
-    private bool CanScrollRight()
-    {
-        var key = (session.ContentVersion, session.FirstLine, session.FirstColumn, _width, _height);
-        if (_canScrollRightKey == key)
-            return _canScrollRight;
-
-        var result = ComputeCanScrollRight();
-        _canScrollRight = result;
-        _canScrollRightKey = key;
-        return result;
-    }
-
-    private bool ComputeCanScrollRight()
-    {
-        if (_width < 32 || _height < 4 || session.DirectoryError is not null || session.IsLoadingDirectory)
-            return false;
-
-        if (session.DisplayedContent is not { Error: null, Lines.Count: > 0 } content)
-            return false;
-
-        var lines = content.Lines;
-        var visibleWidth = VisibleTextWidth(lines.Count);
-        if (visibleWidth <= 0)
-            return false;
-
-        var last = Math.Min(lines.Count, session.FirstLine + ContentRows);
-        for (var index = session.FirstLine; index < last; index++)
-        {
-            _ = TerminalText.Slice(lines[index], visibleWidth, session.FirstColumn, out var clipped);
-            if (clipped)
-                return true;
-        }
-
-        return false;
     }
 
     private void DrawBorder(int left, int right)
@@ -300,7 +230,7 @@ internal sealed class MainWindow(ReadingSession session)
 
             if (index == session.SelectedIndex)
             {
-                var cursor = session.Focus == SessionFocus.Tree ? TerminalTheme.Cursor : TerminalTheme.InactiveCursor;
+                var cursor = !Dialog && session.Focus == SessionFocus.Tree ? TerminalTheme.Cursor : TerminalTheme.InactiveCursor;
                 var text = TerminalText.Clip(indent + marker + node.Entry.Name + suffix, cursorWidth);
                 var pad = Math.Max(0, cursorWidth - UnicodeCalculator.GetWidth(text));
                 _frame.Write(1, row + 1, width, cursor.Start + text + new string(' ', pad) + cursor.End);
@@ -359,11 +289,11 @@ internal sealed class MainWindow(ReadingSession session)
 
         if (start > 0 && used + 2 <= width - 1)
         {
-            builder.Append(TerminalTheme.Muted).Append('…').Append(TerminalTheme.Frame).Append('─');
+            builder.Append(Overflow(0, start)).Append(TerminalTheme.Frame).Append('─');
             used += 2;
         }
 
-        var activeStyle = session.Focus == SessionFocus.Document ? TerminalTheme.Cursor : TerminalTheme.InactiveCursor;
+        var activeStyle = !Dialog && session.Focus == SessionFocus.Document ? TerminalTheme.Cursor : TerminalTheme.InactiveCursor;
 
         for (var i = start; i <= end; i++)
         {
@@ -373,7 +303,7 @@ internal sealed class MainWindow(ReadingSession session)
                 break;
 
             var label = labels[i];
-            var suffix = label.IsModified ? "*" : "";
+            var suffix = label.Suffix;
             var textBudget = available - 2 - suffix.Length;
             var clipped = textBudget > 0 ? TerminalText.Clip(label.Text, textBudget) + suffix : suffix;
             var cellWidth = UnicodeCalculator.GetWidth(clipped) + 2;
@@ -385,13 +315,21 @@ internal sealed class MainWindow(ReadingSession session)
 
         if (end < tabs.Count - 1 && used + 2 <= width)
         {
-            builder.Append(TerminalTheme.Frame).Append('─').Append(TerminalTheme.Muted).Append('…');
+            builder.Append(TerminalTheme.Frame).Append('─').Append(Overflow(end + 1, tabs.Count));
             used += 2;
         }
 
         var trailing = Math.Max(0, width - used);
         builder.Append(TerminalTheme.Frame).Append('─', trailing).Append('┐');
         _frame.Write(x, 0, width + 1, builder.ToString());
+    }
+
+    private string Overflow(int start, int end)
+    {
+        for (var i = start; i < end; i++)
+            if (session.Tabs[i].SaveError is not null)
+                return TerminalTheme.Error + "!";
+        return TerminalTheme.Muted + "…";
     }
 
     private bool IsTabBarDirty(int width)
@@ -407,7 +345,7 @@ internal sealed class MainWindow(ReadingSession session)
 
         for (var i = 0; i < tabs.Count; i++)
         {
-            if (!ReferenceEquals(_tabBarTabs[i].Tab, tabs[i]) || _tabBarTabs[i].IsModified != tabs[i].IsModified)
+            if (!ReferenceEquals(_tabBarTabs[i].Tab, tabs[i]) || _tabBarTabs[i].Suffix != Suffix(tabs[i]))
                 return true;
         }
 
@@ -422,15 +360,18 @@ internal sealed class MainWindow(ReadingSession session)
         _tabBarActiveTab = session.ActiveTab;
         _tabBarTabs.Clear();
         for (var i = 0; i < tabs.Count; i++)
-            _tabBarTabs.Add((tabs[i], tabs[i].IsModified));
+            _tabBarTabs.Add((tabs[i], Suffix(tabs[i])));
     }
 
-    private static (string Text, bool IsModified)[] BuildTabLabels(IReadOnlyList<DocumentTab> tabs)
+    private string Suffix(DocumentTab tab) =>
+        (tab.IsPinned ? "+" : "") + (!session.Settings.AutoSave && tab.IsModified ? "*" : "") + (tab.SaveError is null ? "" : "!");
+
+    private (string Text, string Suffix)[] BuildTabLabels(IReadOnlyList<DocumentTab> tabs)
     {
         if (tabs.Count == 1)
         {
             var single = tabs[0];
-            return [(single.Name, single.IsModified)];
+            return [(single.Name, Suffix(single))];
         }
 
         var duplicateNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -441,24 +382,24 @@ internal sealed class MainWindow(ReadingSession session)
                 duplicateNames.Add(tabs[i].Name);
         }
 
-        var labels = new (string Text, bool IsModified)[tabs.Count];
+        var labels = new (string Text, string Suffix)[tabs.Count];
         for (var i = 0; i < tabs.Count; i++)
         {
             var tab = tabs[i];
             var baseName = duplicateNames.Contains(tab.Name) ? tab.RelativePath : tab.Name;
-            labels[i] = (baseName, tab.IsModified);
+            labels[i] = (baseName, Suffix(tab));
         }
 
         return labels;
     }
 
-    private static (int Start, int End) SelectVisibleTabRange((string Text, bool IsModified)[] labels, int activeIndex, int maxWidth)
+    private static (int Start, int End) SelectVisibleTabRange((string Text, string Suffix)[] labels, int activeIndex, int maxWidth)
     {
         var widths = new int[labels.Length];
         var total = 0;
         for (var i = 0; i < labels.Length; i++)
         {
-            widths[i] = UnicodeCalculator.GetWidth(labels[i].Text) + (labels[i].IsModified ? 1 : 0) + 2;
+            widths[i] = UnicodeCalculator.GetWidth(labels[i].Text) + labels[i].Suffix.Length + 2;
             total += widths[i];
         }
 
@@ -523,6 +464,7 @@ internal sealed class MainWindow(ReadingSession session)
             ReadError.NotFound => "Path not found.",
             ReadError.AccessDenied => "Access denied.",
             ReadError.ReadFailed => "Unable to read this path.",
+            ReadError.Incomplete => "Read incomplete. File length changed.",
             ReadError.Binary => "Binary file or unsupported encoding.",
             ReadError.TooLarge => "File exceeds the 2 MiB preview limit.",
             _ when session.IsLoadingDirectory => "Loading…",
@@ -535,7 +477,14 @@ internal sealed class MainWindow(ReadingSession session)
         var lines = content?.Lines ?? [];
         var hasDocument = session.DirectoryError is null && !session.IsLoadingDirectory && (preview is not null || tab is not null);
         var digits = Math.Max(2, lines.Count.ToString(CultureInfo.InvariantCulture).Length);
-        var canScrollRight = false;
+        var editor = session.Editor;
+        if (editor is not null && lines.Count > 0)
+        {
+            var line = lines[editor.Caret.Line];
+            var cell = _lineMap.Cell(line, editor.Caret.Column);
+            editor.FollowCaret(Rows, textWidth - digits - 2, cell, TerminalText.CaretWidth(line, editor.Caret.Column, cell));
+            _cursor = (x + 1 + digits + 2 + cell - editor.FirstColumn, 1 + editor.Caret.Line - editor.FirstLine);
+        }
 
         for (var row = startRow; row < Rows; row++)
         {
@@ -554,23 +503,143 @@ internal sealed class MainWindow(ReadingSession session)
                 var index = session.FirstLine + bodyRow;
                 if (index < lines.Count)
                 {
-                    var number = (index + 1).ToString(CultureInfo.InvariantCulture).PadLeft(digits);
-                    var text = TerminalText.Slice(lines[index], textWidth - digits - 2, session.FirstColumn, out var clipped);
-                    canScrollRight |= clipped;
-                    lineText = $"{TerminalTheme.Muted}{number}  {TerminalTheme.Text}{text}";
+                    var from = -1;
+                    var to = -1;
+                    if (editor?.Selection is { } range && index >= range.Start.Line && index <= range.End.Line)
+                    {
+                        from = index == range.Start.Line ? range.Start.Column : 0;
+                        to = index == range.End.Line ? range.End.Column : int.MaxValue;
+                    }
+                    var source = lines[index];
+                    if (editor is null)
+                    {
+                        lineText = FormatLine(source, index, textWidth, digits, from, to, false);
+                    }
+                    else
+                    {
+                        if (_editorRows.Length == 0)
+                            _editorRows = new RenderedLine[2 * Rows];
+                        ref var cached = ref _editorRows[index % _editorRows.Length];
+                        if (cached.Index != index || cached.Digits != digits || cached.Offset != session.FirstColumn
+                            || cached.From != from || cached.To != to || cached.Text != source)
+                        {
+                            cached = new(index, digits, session.FirstColumn, from, to, source,
+                                FormatLine(source, index, textWidth, digits, from, to, true));
+                        }
+                        lineText = cached.Output;
+                    }
                 }
             }
 
             _frame.Write(x + 1, row + 1, textWidth, lineText);
         }
-
-        _canScrollRight = canScrollRight;
-        _canScrollRightKey = (session.ContentVersion, session.FirstLine, session.FirstColumn, _width, _height);
     }
+
+    private string FormatLine(string source, int index, int width, int digits, int from, int to, bool editor)
+    {
+        var number = (index + 1).ToString(CultureInfo.InvariantCulture).PadLeft(digits);
+        var text = TerminalText.Slice(source, width - digits - 2, session.FirstColumn, out _, from, to, editor, _lineMap);
+        return $"{TerminalTheme.Muted}{number}  {TerminalTheme.Text}{text}";
+    }
+
+    private void DrawDialog(int x, int width)
+    {
+        // Opening a prompt always advances ContentVersion, even if it directly
+        // replaces another prompt in the same input batch.
+        _shownDialogVersion = session.ContentVersion;
+        var targets = session.ClosePrompt;
+        var group = targets?.Count > 1;
+        string[] actions = session.ConfirmReload ? ["Reload", "Cancel"] :
+            session.ConfirmCloseConflict ? ["Close without saving", "Cancel"] :
+            group ? ["Save All", "Discard All", "Cancel"] : ["Save", "Discard", "Cancel"];
+        var choice = actions[_choice];
+        var heading = session.ConfirmReload ? "Discard edits and reload?" :
+            session.ConfirmCloseConflict ? "File conflict" : "Unsaved changes";
+        var limit = width - 2;
+        _maxPathOffset = 0;
+        _pathStep = limit / 2;
+        for (var row = 0; row < Rows; row++)
+        {
+            var text = "";
+            if (row == Rows - 1)
+            {
+                var cursor = TerminalTheme.Cursor;
+                var total = actions.Sum(action => action.Length + 2);
+                if (total <= limit)
+                    text = string.Concat(actions.Select(action => action == choice
+                        ? cursor.Start + action + cursor.End
+                        : TerminalTheme.Muted + " " + action + " "));
+                else
+                    text = cursor.Start + TerminalText.Clip(choice, limit - 2) + cursor.End;
+            }
+            else if (row == 0)
+                text = TerminalTheme.Title + TerminalText.Clip(heading, limit);
+            else if (_firstPath + row - 1 < (targets?.Count ?? 1))
+            {
+                var tab = targets?[_firstPath + row - 1] ?? session.ActiveTab!;
+                var last = Math.Max(0, TerminalText.Cell(tab.Path, tab.Path.Length) - limit);
+                _maxPathOffset = Math.Max(_maxPathOffset, last);
+                text = TerminalTheme.Text + (_pathOffset is { } offset
+                    ? TerminalText.Slice(tab.Path, limit, Math.Min(offset, last), out _)
+                    : TerminalText.ClipPath(tab.RelativePath, limit));
+            }
+            _frame.Write(x + 1, row + 1, limit, text);
+        }
+    }
+
+    private string? Notice()
+    {
+        if (Dialog)
+            return "←→ Choose  Home Shift+←→ Path  End Names  PgUp/PgDn Files  Enter Confirm  Esc Cancel";
+        if (_notice is not null)
+            return _notice;
+        if (session.CloseBlockedBy is { SaveError: { } blocked } failed && failed != session.Editor)
+            return WithPath($"Alt+E  {SaveReason(blocked)}", failed.Path);
+        if (session.ActiveTab is { SaveError: { } error } tab)
+        {
+            var message = SaveReason(error);
+            const string actions = "Ctrl+C copy  Ctrl+R reload  Ctrl+S retry";
+            var room = _width - 2 - message.Length - 2;
+            var hints = room >= actions.Length ? actions :
+                room >= "Ctrl+C Ctrl+R Ctrl+S".Length ? "Ctrl+C Ctrl+R Ctrl+S" : "Ctrl+C Ctrl+R";
+            return WithPath($"{message}  {hints}", tab.Path);
+        }
+        if (session.Editor?.Content?.ReadOnlyReason is { } reason)
+            return reason == ReadError.AccessDenied ? "Read-only. No write access." : "Read-only. Editing requires UTF-8.";
+        return session.Settings.Warning;
+    }
+
+    private string WithPath(string message, string path)
+    {
+        var space = _width - 2 - message.Length - 2;
+        if (space < 2)
+            return message;
+        return $"{message}  {TerminalText.ClipPath(path, space)}";
+    }
+
+    private static string SaveReason(SaveError error) => error switch
+    {
+        SaveError.Conflict => "File conflict",
+        SaveError.AccessDenied => "Access denied",
+        SaveError.ReloadFailed => "Reload failed",
+        _ => "Save failed"
+    };
 
     private void DrawStatus(int width, int y)
     {
         var innerWidth = width - 2;
+        var notice = Notice();
+        if (notice is not null || _showingNotice)
+        {
+            _frame.Write(1, y, innerWidth, notice is null ? "" : TerminalTheme.Error + TerminalText.Clip(notice, innerWidth));
+            _clearNoticeOnInput = !Dialog && _notice is not null;
+            _showingNotice = notice is not null;
+            if (_showingNotice)
+            {
+                _frame.ForgetStatusHints(y);
+                return;
+            }
+        }
         var (hints, hintsSlotWidth) = SelectStatusHints(innerWidth);
         var path = session.Focus == SessionFocus.Document
             ? session.ActiveTab?.Path ?? session.Selected?.Path ?? session.Root
@@ -597,10 +666,10 @@ internal sealed class MainWindow(ReadingSession session)
     private (string Hints, int SlotWidth) SelectStatusHints(int innerWidth)
     {
         const string treeFull = "↑↓ Move   Ctrl+↑↓ Branch   ←→ Fold   Space Preview   Enter Open   " +
-            "Ctrl+Alt+←→ Tabs   Alt+X Close   Alt+F1 Reveal   Esc Back   Ctrl+Q Quit";
+            "Ctrl+Alt+←→ Tabs   Alt+W Close   Alt+X Close others   Alt+P Pin   Alt+F1 Reveal   Esc Back   Ctrl+Q Quit";
         const string treeMedium = "↑↓ Move   ←→ Fold   Space Preview   Enter Open   Alt+F1 Reveal   Ctrl+Q Quit";
-        const string docFull = "Alt+1 Tree   Alt+F1 Reveal   Ctrl+Alt+←→ Tabs   Alt+X Close   ↑↓/PgUp/PgDn Scroll   ←→ Pan   Ctrl+Q Quit";
-        const string docMedium = "Alt+1 Tree   Alt+F1 Reveal   Ctrl+Alt+←→ Tabs   PgUp/PgDn Scroll   Ctrl+Q Quit";
+        const string docFull = "Alt+1 Tree   Alt+F1 Reveal   Ctrl+Alt+←→ Tabs   Alt+W Close   Alt+X Close others   Alt+P Pin   Ctrl+S Save   Ctrl+Z Undo   Ctrl+Shift+Z Redo   Ctrl+Q Quit";
+        const string docMedium = "Alt+1 Tree   Alt+F1 Reveal   Ctrl+Alt+←→ Tabs   Ctrl+S Save   Ctrl+Q Quit";
         const string narrow = "Ctrl+Q Quit";
 
         var fullSlot = Math.Max(treeFull.Length, docFull.Length);

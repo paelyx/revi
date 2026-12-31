@@ -7,5 +7,7 @@ public enum ReadError
     ReadFailed,
     OutsideRoot,
     Binary,
-    TooLarge
+    TooLarge,
+    Incomplete,
+    UnsupportedEncoding
 }

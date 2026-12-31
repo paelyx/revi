@@ -3,6 +3,7 @@ import argparse
 import ctypes as c
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -47,7 +48,7 @@ def tree_fixture(data):
             (branch / f"file-{f:03}.txt").write_text("\r\n".join(lines), encoding="utf8")
 
 
-def series(baseline, stress, unicode, tree, candidate_first, baseline_manual):
+def series(baseline, stress, unicode, tree, candidate_first, baseline_manual, baseline_editor):
     folder = ROOT / "artifacts/measurements" / uuid.uuid4().hex[:12]
     folder.mkdir(parents=True)
     print(folder, flush=True)
@@ -62,7 +63,8 @@ def series(baseline, stress, unicode, tree, candidate_first, baseline_manual):
     versions["stress"] = stress
     versions["unicode"] = unicode
     versions["tree"] = tree
-    versions["baseline_manual"] = baseline_manual
+    versions["baseline_manual"] = baseline_manual or baseline_editor
+    versions["baseline_editor"] = baseline_editor
     versions["commit"] = sp.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     versions["dirty"] = bool(sp.check_output(["git", "status", "--porcelain"], cwd=ROOT))
     versions["assembly_sha256"] = {
@@ -90,6 +92,7 @@ def series(baseline, stress, unicode, tree, candidate_first, baseline_manual):
 
 def record(folder):
     versions = json.loads((folder / "versions.json").read_text())
+    supports_output = "-o," in sp.check_output(["wezterm", "record", "--help"], text=True)
     for i, app in enumerate(versions["runs"], 1):
         prefix = folder / f"{app}-{i}"
         flags = []
@@ -101,9 +104,19 @@ def record(folder):
             flags.append("--tree")
         if app == "revi" or (app == "baseline" and versions.get("baseline_manual")):
             flags.append("--manual")
-        sp.run(["wezterm", "record", "-o", str(prefix.with_suffix(".cast")),
-                "--cwd", versions["data_dir"], "--", sys.executable, __file__,
-                "--feed", str(prefix), versions["apps"][app], *flags], check=True)
+        if app == "revi" or (app == "baseline" and versions.get("baseline_editor")):
+            flags.append("--editor")
+        cast = prefix.with_suffix(".cast")
+        command = ["--cwd", versions["data_dir"], "--", sys.executable, __file__,
+                   "--feed", str(prefix), versions["apps"][app], *flags]
+        if supports_output:
+            sp.run(["wezterm", "record", "-o", str(cast), *command], check=True)
+        else:
+            # WezTerm 20240203 always chooses a random name in the OS temp directory.
+            with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                sp.run(["wezterm", "record", *command], env=dict(os.environ, TMP=tmp, TEMP=tmp), check=True)
+                recording, = Path(tmp).glob("wezterm-recording-*.cast.txt")
+                shutil.copyfile(recording, cast)
         if not prefix.with_suffix(".json").exists():
             raise RuntimeError(f"No data for {prefix}")
 
@@ -229,7 +242,7 @@ def feed_tree(prefix, exe):
         esc_stamp = key(27, 1, 27, 0)
         until(esc_stamp + .3)
 
-        # Open file-003.txt so tabs are [README.md, file-002.txt, file-003.txt], then measure Ctrl+Alt+Left/Right and Alt+X
+        # Open file-003.txt so tabs are [README.md, file-002.txt, file-003.txt], then measure Ctrl+Alt+Left/Right and Alt+W
         alt1_after_esc = key(49, 2, 0, 2)  # Alt+1
         time.sleep(.1)
         key(40, 80); time.sleep(.08)  # file-002.txt
@@ -243,8 +256,8 @@ def feed_tree(prefix, exe):
         # Ctrl+Alt+Right -> file-003.txt
         tab_switch_right = key(39, 77, 0, 266)
         until(tab_switch_right + .25)
-        # Alt+X -> close file-003.txt -> activates left neighbor file-002.txt (VK_X = 88, scan = 45, LEFT_ALT = 2)
-        tab_close = key(88, 45, 0, 2)
+        # Alt+W -> close file-003.txt -> activates left neighbor file-002.txt (VK_W = 87, scan = 17, LEFT_ALT = 2)
+        tab_close = key(87, 17, 0, 2)
         until(tab_close + .25)
 
         b_mark = marker(1)
@@ -269,7 +282,7 @@ def feed_tree(prefix, exe):
     prefix.with_suffix(".json").write_text(json.dumps(payload, indent=2))
 
 
-def feed(prefix, exe, unicode, stress, manual):
+def feed(prefix, exe, unicode, stress, manual, editor):
     start = time.perf_counter()
     p = sp.Popen([exe])
     try:
@@ -321,7 +334,10 @@ def feed(prefix, exe, unicode, stress, manual):
                 ot = key(13, 28, 13, 0)  # Enter on 086
                 open_trigger = {"file": 86, "stamp": ot}
                 until(ot + .35)
-                for vk, scan in [(34, 81), (39, 77), (37, 75), (33, 73)] * 5:
+                cycle = [(34, 81), (39, 77), (37, 75)]
+                if editor:
+                    cycle.extend([(35, 79), (36, 71)])  # End and Home force horizontal scrolling.
+                for vk, scan in (cycle + [(33, 73)]) * 5:
                     pt = key(vk, scan)
                     page_keys.append(pt)
                     until(pt + .1)
@@ -349,7 +365,7 @@ def feed(prefix, exe, unicode, stress, manual):
         exe=exe, mode="manual" if manual else "auto", keys=keys, markers=[a, b],
         steady=steady, busy=busy, exit=p.returncode, peak_bytes=peak, settled_bytes=settled,
         extra=extra, preview_triggers=preview_triggers, stress_moves=stress_moves,
-        up_keys=up_keys, open_trigger=open_trigger, page_keys=page_keys,
+        up_keys=up_keys, open_trigger=open_trigger, page_keys=page_keys, editor=editor,
     )
     prefix.with_suffix(".json").write_text(json.dumps(payload, indent=2))
 
@@ -360,17 +376,19 @@ if __name__ == "__main__":
         if "--tree" in flags:
             feed_tree(Path(sys.argv[2]), sys.argv[3])
         else:
-            feed(Path(sys.argv[2]), sys.argv[3], "--unicode" in flags, "--stress" in flags, "--manual" in flags)
+            feed(Path(sys.argv[2]), sys.argv[3], "--unicode" in flags, "--stress" in flags, "--manual" in flags, "--editor" in flags)
     elif sys.argv[1:2] == ["--record"]:
         record(Path(sys.argv[2]))
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--baseline", type=Path, help="Saved Release Revi executable")
-        parser.add_argument("--baseline-manual", action="store_true", help="Treat the baseline executable as Mode A (explicit Space/Enter)")
+        baseline_mode = parser.add_mutually_exclusive_group()
+        baseline_mode.add_argument("--baseline-manual", action="store_true", help="Manual preview viewer with 20 Unicode steps")
+        baseline_mode.add_argument("--baseline-editor", action="store_true", help="Editor with manual preview and 30 Unicode steps")
         parser.add_argument("--candidate-first", action="store_true", help="Swap the Revi builds for a follow-up series")
         mode = parser.add_mutually_exclusive_group()
         mode.add_argument("--stress", action="store_true", help="Revi only, with large, binary and oversized files")
         mode.add_argument("--unicode", action="store_true", help="Revi only, with long lines, Up, paging and panning")
         mode.add_argument("--tree", action="store_true", help="Revi only, wide branch expand, Ctrl+Up/Down, Space, Enter and Esc")
         args = parser.parse_args()
-        series(args.baseline, args.stress, args.unicode, args.tree, args.candidate_first, args.baseline_manual)
+        series(args.baseline, args.stress, args.unicode, args.tree, args.candidate_first, args.baseline_manual, args.baseline_editor)

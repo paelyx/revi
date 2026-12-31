@@ -1,6 +1,6 @@
 namespace Paelyx.Revi.Application;
 
-public sealed class DocumentTab
+public sealed partial class DocumentTab
 {
     private readonly Action _onViewChanged;
 
@@ -20,7 +20,6 @@ public sealed class DocumentTab
     public string Path { get; }
     public string RelativePath { get; }
     public FilePreview? Content { get; private set; }
-    public bool IsModified { get; internal set; }
     public TextPosition Caret { get; internal set; }
     public TextSelection? Selection { get; internal set; }
     public int FirstLine { get; private set; }
@@ -41,22 +40,22 @@ public sealed class DocumentTab
         return true;
     }
 
-    public bool ScrollHorizontally(int columns)
-    {
-        var next = Math.Max(0, FirstColumn + columns);
-        if (next == FirstColumn)
-            return false;
-
-        FirstColumn = next;
-        _onViewChanged();
-        return true;
-    }
-
     internal void MarkLoading(long requestId) => PendingReadId = requestId;
 
     internal void ApplyRead(FilePreview content)
     {
         Content = content;
+        DiskVersion = content.Version;
+        Revision = SavedRevision = ++_nextRevision;
+        _undo = _redo = null;
+        _graphemes = null;
+        EditTooLarge = false;
+        Caret = default;
+        FirstLine = FirstColumn = 0;
+        PreferredColumn = null;
+        Selection = null;
+        SaveError = null;
+        SaveDue = null;
         PendingReadId = null;
     }
 

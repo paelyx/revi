@@ -9,21 +9,18 @@ public static class TerminalApp
         ArgumentNullException.ThrowIfNull(session);
         using var console = new WindowsConsole();
         var window = new MainWindow(session);
-        while (true)
+        while (!session.ShouldQuit)
         {
-            var changed = false;
-            while (Console.KeyAvailable)
-            {
-                var key = Console.ReadKey(intercept: true);
-                if (key is { Key: ConsoleKey.Q, Modifiers: ConsoleModifiers.Control })
-                    return;
-                changed |= window.Handle(key);
-            }
-
+            var (changed, width, height) = console.ReadInput(window, session);
+            if (session.ShouldQuit)
+                break;
             changed |= session.UpdateReads();
-            console.Write(window.Render(Console.WindowWidth, Console.WindowHeight, Environment.TickCount64, changed));
-
-            console.Wait(session.PendingRead, window.NextRefresh(Environment.TickCount64));
+            if (session.ShouldQuit)
+                break;
+            console.Write(window.Render(width, height, Environment.TickCount64, changed));
+            var delay = window.NextRefresh(Environment.TickCount64);
+            var save = session.NextSaveDelay;
+            console.Wait(session.PendingRead, delay < 0 ? save : save < 0 ? delay : Math.Min(delay, save));
         }
     }
 }

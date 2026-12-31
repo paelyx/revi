@@ -5,6 +5,25 @@ namespace Paelyx.Revi.Host.Tests;
 
 public sealed class TerminalTextTests
 {
+    [Fact]
+    public void LineMap_ReusesGraphemeBoundariesAndResetsAfterAnEdit()
+    {
+        var map = new TerminalText.LineMap();
+        var line = string.Concat(Enumerable.Repeat("я\t界👩‍💻e\u0301 ", 900));
+        foreach (var text in new[] { line, "界" + line })
+        {
+            foreach (var column in new[] { text.Length, text.Length - 11, text.Length - 440 })
+            {
+                var cell = TerminalText.Cell(text, column);
+                Assert.Equal(cell, map.Cell(text, column));
+                var offset = cell - 47;
+                var expected = TerminalText.Slice(text, 50, offset, out var clipped, 0, column, true);
+                Assert.Equal(expected, TerminalText.Slice(text, 50, offset, out var actual, 0, column, true, map));
+                Assert.Equal(clipped, actual);
+            }
+        }
+    }
+
     [Theory]
     [InlineData("abc", 3, 0, "abc")]
     [InlineData("abcdef", 3, 2, "cd…")]
@@ -26,5 +45,17 @@ public sealed class TerminalTextTests
         var result = TerminalText.Slice(text, width, offset, out _);
 
         Assert.Equal(expected, result);
+    }
+
+    [Theory]
+    [InlineData("\t界", 2, 6)]
+    [InlineData("👩‍💻", 5, 2)]
+    [InlineData("e\u0301", 2, 1)]
+    [InlineData("ф\tx", 3, 5)]
+    public void CellAndColumn_RoundTripGraphemeBoundaries(string text, int column, int cell)
+    {
+        Assert.Equal(cell, TerminalText.Cell(text, column));
+        Assert.Equal(column, TerminalText.Column(text, cell));
+        Assert.True(TerminalText.Column(text, cell - 1) < column);
     }
 }

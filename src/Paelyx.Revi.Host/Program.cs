@@ -15,7 +15,8 @@ internal static class Program
         if (args is ["--help" or "-h"])
         {
             output.WriteLine(usage);
-            output.WriteLine("Press Ctrl+Q to quit.");
+            output.WriteLine("Enter opens the editor. Autosave is on by default. Ctrl+S saves immediately.");
+            output.WriteLine("Alt+P pin, Alt+W close, Alt+X close other unpinned tabs, Ctrl+Q quit.");
             return 0;
         }
 
@@ -37,7 +38,9 @@ internal static class Program
 
     private static void Start(string path)
     {
-        using var session = new ReadingSession(path, new ProjectReader());
+        var settings = SettingsLoader.Load(AppContext.BaseDirectory, Environment.GetEnvironmentVariable("REVI_CONFIG_DIR"),
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
+        using var session = new ReadingSession(path, new ProjectReader(), new ProjectWriter(), settings);
         TerminalApp.Run(session);
     }
 }

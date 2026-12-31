@@ -46,8 +46,9 @@ public sealed class MainWindowTests
     {
         var data = new Builder().WithFile("A.cs", "a1").WithFile("B.cs", "b1").WithFile("C.cs", "c1");
         using var session = Prepare(data);
-        session.ActiveTab!.ApplyRead(new FilePreview(["a edited"]));
-        session.ActiveTab.IsModified = true;
+        session.OpenSelected();
+        Assert.True(session.Insert("a edited"));
+        session.FocusTree();
         var window = new MainWindow(session);
         var modifiedFrame = window.Render(80, 10);
         Assert.Contains(TerminalTheme.InactiveCursor.Start + "A.cs*" + TerminalTheme.InactiveCursor.End, modifiedFrame);
@@ -249,7 +250,7 @@ public sealed class MainWindowTests
     }
 
     [Fact]
-    public void Handle_DocumentFocusSupportsScrollingPanningAndAlt1ReturnsToTree()
+    public void Handle_DocumentMovesCaretAndAlt1ReturnsToTree()
     {
         var data = new Builder().WithFile("A.txt", new string('a', 100), "two", "three", "four");
         using var session = Prepare(data);
@@ -261,20 +262,20 @@ public sealed class MainWindowTests
         Assert.Equal(SessionFocus.Document, session.Focus);
         window.Render(50, 6);
 
-        // Right pans horizontally, Left pans back
+        // Horizontal movement within the viewport keeps the same origin.
         Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
-        Assert.Equal(8, session.FirstColumn);
+        Assert.Equal(1, session.ActiveTab!.Caret.Column);
         Assert.True(window.Handle(Key(ConsoleKey.LeftArrow)));
         Assert.Equal(0, session.FirstColumn);
 
-        // Down scrolls by 1 line in document
+        // Down moves by one line.
         Assert.True(window.Handle(Key(ConsoleKey.DownArrow)));
-        Assert.Equal(1, session.FirstLine);
+        Assert.Equal(1, session.ActiveTab!.Caret.Line);
 
         // Alt+1 returns focus to Tree keeping document scroll
         Assert.True(window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt)));
         Assert.Equal(SessionFocus.Tree, session.Focus);
-        Assert.Equal(1, session.FirstLine);
+        Assert.Equal(1, session.ActiveTab!.Caret.Line);
     }
 
     [Fact]
@@ -351,7 +352,7 @@ public sealed class MainWindowTests
         Assert.Contains("l2", previewFrame);
         Assert.DoesNotContain("l3", previewFrame);
 
-        Assert.True(session.Scroll(2, 2));
+        Assert.True(session.Preview!.Scroll(2, 2));
         Assert.Equal(2, session.FirstLine);
         var paged = window.Render(60, 6);
         Assert.Contains("l3", paged);
@@ -389,8 +390,11 @@ public sealed class MainWindowTests
         Assert.Contains("delta.cs", initialNarrow);
         Assert.Contains("…", initialNarrow);
 
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Control)));
+        Assert.Equal("delta.cs", session.Editor!.Name);
+        Assert.Equal(new TextPosition(0, 5), session.Editor.Caret);
+
         // Non-matching modifier combinations are ignored
-        Assert.False(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Control)));
         Assert.False(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Alt)));
         Assert.False(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Control | ConsoleModifiers.Alt | ConsoleModifiers.Shift)));
         Assert.False(window.Handle(Key(ConsoleKey.X, ConsoleModifiers.Control | ConsoleModifiers.Alt)));
@@ -408,18 +412,18 @@ public sealed class MainWindowTests
         Assert.Equal("delta.cs", session.ActiveTab?.Name);
         Assert.Equal(SessionFocus.Document, session.Focus);
 
-        // Alt+X with Russian KeyChar ('ч') still closes active tab via ConsoleKey.X + Alt
-        var altXRu = new ConsoleKeyInfo('ч', ConsoleKey.X, shift: false, alt: true, control: false);
-        Assert.True(window.Handle(altXRu));
+        // Alt+W with Russian KeyChar ('ц') still closes active tab via ConsoleKey.W + Alt
+        var altWRu = new ConsoleKeyInfo('ц', ConsoleKey.W, shift: false, alt: true, control: false);
+        Assert.True(window.Handle(altWRu));
         var afterClose = window.Render(38, 8);
         Assert.Equal(["alpha.cs", "beta.cs", "gamma.cs"], session.Tabs.Select(tab => tab.Name));
         Assert.Equal("gamma.cs", session.ActiveTab?.Name);
         Assert.Contains("gamma body", afterClose);
 
         // Close remaining 3 tabs -> clears content area and restores Tree focus
-        Assert.True(window.Handle(Key(ConsoleKey.X, ConsoleModifiers.Alt)));
-        Assert.True(window.Handle(Key(ConsoleKey.X, ConsoleModifiers.Alt)));
-        Assert.True(window.Handle(Key(ConsoleKey.X, ConsoleModifiers.Alt)));
+        Assert.True(window.Handle(Key(ConsoleKey.W, ConsoleModifiers.Alt)));
+        Assert.True(window.Handle(Key(ConsoleKey.W, ConsoleModifiers.Alt)));
+        Assert.True(window.Handle(Key(ConsoleKey.W, ConsoleModifiers.Alt)));
         var emptyFrame = window.Render(38, 8);
         Assert.Empty(session.Tabs);
         Assert.Equal(SessionFocus.Tree, session.Focus);
@@ -455,9 +459,9 @@ public sealed class MainWindowTests
             steppedWindow.Render(32, 4);
         }
 
-        Assert.Equal(1, batchedMoves);
+        Assert.Equal(8, batchedMoves);
         Assert.Equal(steppedMoves, batchedMoves);
-        Assert.Equal(8, batchedSession.FirstColumn);
+        Assert.Equal(8, batchedSession.ActiveTab!.Caret.Column);
         Assert.Equal(steppedSession.FirstColumn, batchedSession.FirstColumn);
         Assert.True(batchedWindow.Handle(Key(ConsoleKey.LeftArrow)));
         Assert.Equal(0, batchedSession.FirstColumn);
@@ -475,8 +479,106 @@ public sealed class MainWindowTests
         window.Render(40, 4);
 
         Assert.True(window.Handle(Key(ConsoleKey.DownArrow)));
-        Assert.False(window.Handle(Key(ConsoleKey.RightArrow)));
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
+        Assert.Equal(new TextPosition(1, 1), session.ActiveTab!.Caret);
         Assert.Equal(0, session.FirstColumn);
+    }
+
+    [Theory]
+    [InlineData("界", false)]
+    [InlineData("界", true)]
+    [InlineData("👩‍💻", false)]
+    [InlineData("👩‍💻", true)]
+    public void Handle_DeleteAtRightEdge_ShowsTheWholeTargetBeforeRemoval(string grapheme, bool fromRight)
+    {
+        const string prefix = "123456789012";
+        using var session = Prepare(new Builder().WithFile("A", prefix + grapheme + "Z"));
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        if (fromRight)
+        {
+            window.Handle(Key(ConsoleKey.End));
+            window.HandleRepeated(Key(ConsoleKey.LeftArrow), 2);
+        }
+        else
+            window.HandleRepeated(Key(ConsoleKey.RightArrow), prefix.Length);
+
+        var frame = window.Render(32, 6);
+        Assert.Contains(prefix[1..] + grapheme, frame);
+        Assert.Contains("\e[2;29H\e[?25h", frame);
+        Assert.True(window.Handle(Key(ConsoleKey.Delete)));
+        Assert.Equal([prefix + "Z"], session.DisplayedContent!.Lines);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Handle_RepeatedLeftCrossesGraphemeCheckpointsAndUsesTheEditedLine(bool extend)
+    {
+        var prefix = new string('Я', 5120);
+        const string tail = "👩‍💻e\u0301";
+        using var session = Prepare(new Builder().WithFile("A", prefix + tail));
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        window.Handle(Key(ConsoleKey.End));
+        var key = Key(ConsoleKey.LeftArrow, extend ? ConsoleModifiers.Shift : 0);
+        Assert.True(window.HandleRepeated(key, 3));
+        Assert.Equal(prefix.Length - 1, session.Editor!.Caret.Column);
+        Assert.Equal(extend ? "Я" + tail : "", session.Editor.SelectedText);
+        Assert.True(session.Insert("👩‍💻"));
+        Assert.True(window.HandleRepeated(Key(ConsoleKey.LeftArrow, ConsoleModifiers.Shift), 2));
+        Assert.Equal("Я👩‍💻", session.Editor.SelectedText);
+        Assert.True(session.Undo());
+        window.Handle(Key(ConsoleKey.End));
+        window.HandleRepeated(Key(ConsoleKey.LeftArrow, ConsoleModifiers.Shift), 2);
+        Assert.Equal(tail, session.Editor.SelectedText);
+    }
+
+    [Fact]
+    public void Handle_RejectedCharacterRemainsVisibleThroughTheFirstFrameOfBatchedInput()
+    {
+        var line = new string('x', FilePreview.MaxBytes - 1);
+        using var session = Prepare(new Builder().WithFile("A", line));
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        window.Render(32, 6);
+
+        window.Handle(new('Я', ConsoleKey.Z, true, false, false));
+        window.Handle(new('a', ConsoleKey.A, false, false, false));
+        var frame = window.Render(32, 6);
+        Assert.Contains("Edit exceeds 2 MiB limit.", frame);
+        Assert.StartsWith("axx", session.DisplayedContent!.Lines[0]);
+        Assert.True(window.Handle(Key(ConsoleKey.Home)));
+        Assert.Contains("Ctrl+Q Quit", window.Render(32, 6));
+    }
+
+    [Fact]
+    public void Handle_DialogDoesNotConsumeAnUnseenEditWarning()
+    {
+        using var session = Prepare(new Builder().WithFile("A", "x"));
+        var window = new MainWindow(session, new Clipboard { Text = new string('x', FilePreview.MaxBytes) });
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local");
+        window.Handle(Key(ConsoleKey.V, ConsoleModifiers.Control));
+        window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        Assert.Contains("Unsaved changes", window.Render(32, 6));
+        window.Handle(Key(ConsoleKey.Escape));
+        window.Handle(Key(ConsoleKey.Home));
+        Assert.Contains("Edit exceeds 2 MiB limit.", window.Render(32, 6));
+    }
+
+    [Fact]
+    public void Handle_OversizedPasteKeepsSelectionAndShowsReasonInNarrowWindow()
+    {
+        using var session = Prepare(new Builder().WithFile("A", "abc"));
+        var window = new MainWindow(session, new Clipboard { Text = new string('Я', 1024 * 1024) });
+        window.Handle(Key(ConsoleKey.Enter));
+        window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Shift));
+        window.Handle(Key(ConsoleKey.V, ConsoleModifiers.Control));
+        Assert.Contains("Edit exceeds 2 MiB limit.", window.Render(32, 6));
+        Assert.Equal("a", session.Editor!.SelectedText);
+        Assert.False(session.Editor.IsModified);
+        Assert.False(session.Undo());
     }
 
     [Theory]
@@ -496,6 +598,7 @@ public sealed class MainWindowTests
         var positions = new List<int>();
         while (true)
         {
+            window.Render(32, 4);
             positions.Add(session.FirstColumn);
             var slice = TerminalText.Slice(firstLine, visibleWidth, session.FirstColumn, out _);
             foreach (var rune in slice.EnumerateRunes())
@@ -504,7 +607,7 @@ public sealed class MainWindowTests
                     seen.Add(rune);
             }
 
-            if (!window.Handle(Key(ConsoleKey.RightArrow)))
+            if (session.ActiveTab!.Caret.Column == firstLine.Length || !window.Handle(Key(ConsoleKey.RightArrow)))
                 break;
 
             Assert.True(positions.Count <= firstLine.Length + 2);
@@ -514,7 +617,10 @@ public sealed class MainWindowTests
             Assert.Contains(rune, seen);
 
         while (session.FirstColumn > 0)
+        {
             Assert.True(window.Handle(Key(ConsoleKey.LeftArrow)));
+            window.Render(32, 4);
+        }
 
         Assert.Equal(0, session.FirstColumn);
     }
@@ -538,7 +644,7 @@ public sealed class MainWindowTests
 
         // Ctrl+Alt+Right -> short.json, immediately followed by RightArrow without Render
         Assert.True(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Control | ConsoleModifiers.Alt)));
-        Assert.False(window.Handle(Key(ConsoleKey.RightArrow)));
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
         Assert.Equal("short.json", session.ActiveTab?.Name);
         Assert.Equal(0, session.FirstColumn);
         window.Render(80, 24);
@@ -547,15 +653,15 @@ public sealed class MainWindowTests
         Assert.True(window.Handle(Key(ConsoleKey.LeftArrow, ConsoleModifiers.Control | ConsoleModifiers.Alt)));
         Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
         Assert.Equal("long.txt", session.ActiveTab?.Name);
-        Assert.Equal(8, session.FirstColumn);
+        Assert.Equal(1, session.ActiveTab!.Caret.Column);
 
-        // Return to short.json, render, then Alt+X close and immediately press RightArrow without Render
+        // Return to short.json, render, then Alt+W close and immediately press RightArrow without Render
         Assert.True(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Control | ConsoleModifiers.Alt)));
         window.Render(80, 24);
-        Assert.True(window.Handle(Key(ConsoleKey.X, ConsoleModifiers.Alt)));
+        Assert.True(window.Handle(Key(ConsoleKey.W, ConsoleModifiers.Alt)));
         Assert.Equal("long.txt", session.ActiveTab?.Name);
         Assert.True(window.Handle(Key(ConsoleKey.RightArrow)));
-        Assert.Equal(16, session.FirstColumn);
+        Assert.Equal(2, session.ActiveTab!.Caret.Column);
     }
 
     [Theory]
@@ -625,8 +731,7 @@ public sealed class MainWindowTests
         Assert.True(window.Handle(Key(ConsoleKey.Enter)));
         session.UpdateReads();
 
-        session.ActiveTab!.ApplyRead(new FilePreview(["edited"]));
-        session.ActiveTab.IsModified = true;
+        Assert.True(session.Insert("edited"));
 
         // Open preview.txt from tree while modified long tab is active
         Assert.True(window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt)));
@@ -865,6 +970,8 @@ public sealed class MainWindowTests
         using var session = Prepare(data);
         var window = new MainWindow(session);
         window.Handle(Key(ConsoleKey.Escape));
+        if (key == ConsoleKey.RightArrow)
+            window.Handle(Key(ConsoleKey.End));
         window.Render(40, 6);
 
         Assert.True(window.Handle(Key(ConsoleKey.F1, ConsoleModifiers.Alt)));
@@ -898,9 +1005,465 @@ public sealed class MainWindowTests
     private static ConsoleKeyInfo Key(ConsoleKey key, ConsoleModifiers modifiers = 0) =>
         new('\0', key, modifiers.HasFlag(ConsoleModifiers.Shift), modifiers.HasFlag(ConsoleModifiers.Alt), modifiers.HasFlag(ConsoleModifiers.Control));
 
+
+    [Fact]
+    public void Handle_WordShortcutsOnlyMoveInTheEditorAndScrollWithTheActiveEnd()
+    {
+        var word = new string('w', 60);
+        using var session = Prepare(new Builder().WithFile("a.txt", word + " last"));
+        var window = new MainWindow(session);
+        const ConsoleModifiers select = ConsoleModifiers.Control | ConsoleModifiers.Shift;
+
+        Assert.False(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Control)));
+        window.Handle(Key(ConsoleKey.Spacebar));
+        Assert.NotNull(session.Preview);
+        Assert.False(window.Handle(Key(ConsoleKey.RightArrow, select)));
+        window.Handle(Key(ConsoleKey.Escape));
+        window.Render(40, 6);
+
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow, select)));
+        Assert.Equal(word, session.Editor!.SelectedText);
+        Assert.Contains(TerminalTheme.Selection, window.Render(40, 6));
+        Assert.True(session.FirstColumn > 0);
+        Assert.True(window.Handle(Key(ConsoleKey.LeftArrow, select)));
+        Assert.Null(session.Editor.Selection);
+        window.Render(40, 6);
+        Assert.Equal(0, session.FirstColumn);
+
+        window.Handle(Key(ConsoleKey.End));
+        Assert.True(window.Handle(Key(ConsoleKey.LeftArrow, ConsoleModifiers.Control)));
+        Assert.Equal(new TextPosition(0, word.Length + 1), session.Editor.Caret);
+        Assert.Null(session.Editor.Selection);
+    }
+
+    [Fact]
+    public void Handle_MultilinePasteReplacesReverseSelectionAsOneEditAndRestoresGraphemes()
+    {
+        var data = new Builder().WithFile("a.txt", "a👩‍💻e\u0301", "last");
+        using var session = Prepare(data);
+        var clipboard = new Clipboard { Text = "Привет\r\n\t界" };
+        var window = new MainWindow(session, clipboard);
+        window.Handle(Key(ConsoleKey.Enter));
+        window.Handle(Key(ConsoleKey.End));
+        window.Handle(Key(ConsoleKey.LeftArrow, ConsoleModifiers.Shift));
+        window.Handle(Key(ConsoleKey.LeftArrow, ConsoleModifiers.Shift));
+        var selection = session.Editor!.Selection;
+        Assert.Equal("👩‍💻e\u0301", session.Editor.SelectedText);
+        Assert.Contains(TerminalTheme.Selection, window.Render(50, 8));
+
+        Assert.True(window.Handle(Key(ConsoleKey.V, ConsoleModifiers.Control)));
+        Assert.Equal(["aПривет", "\t界", "last"], session.DisplayedContent!.Lines);
+        Assert.True(window.Handle(Key(ConsoleKey.Z, ConsoleModifiers.Control)));
+        Assert.Equal(selection, session.Editor.Selection);
+        Assert.False(session.Editor.IsModified);
+        Assert.True(window.Handle(Key(ConsoleKey.Z, ConsoleModifiers.Control | ConsoleModifiers.Shift)));
+        Assert.Equal(new TextPosition(1, 2), session.Editor.Caret);
+        Assert.True(window.Handle(Key(ConsoleKey.Backspace)));
+        Assert.True(window.Handle(Key(ConsoleKey.Backspace)));
+        Assert.True(window.Handle(Key(ConsoleKey.Backspace)));
+        Assert.Equal(["aПривет", "last"], session.DisplayedContent.Lines);
+        Assert.False(window.Handle(Key(ConsoleKey.Z, ConsoleModifiers.Control | ConsoleModifiers.Shift)));
+    }
+
+    [Fact]
+    public void Handle_TypingAltGrAndSurrogatesThenCutFailureKeepsSelection()
+    {
+        using var session = Prepare(new Builder().WithFile("a", ""));
+        var clipboard = new Clipboard { Fail = true };
+        var window = new MainWindow(session, clipboard);
+        window.Render(80, 8);
+        window.Handle(Key(ConsoleKey.Enter));
+        window.Handle(new('€', ConsoleKey.E, false, true, true));
+        window.Handle(new('ф', ConsoleKey.A, false, false, false));
+        foreach (var ch in "😀")
+            window.Handle(new(ch, ConsoleKey.None, false, false, false));
+        window.Handle(Key(ConsoleKey.Home, ConsoleModifiers.Shift));
+        window.Handle(Key(ConsoleKey.X, ConsoleModifiers.Control));
+        Assert.Contains("Cannot copy", window.Render(80, 8));
+        Assert.Equal("€ф😀", session.Editor!.SelectedText);
+
+        clipboard.Fail = false;
+        Assert.True(window.Handle(Key(ConsoleKey.X, ConsoleModifiers.Control)));
+        Assert.Equal("€ф😀", clipboard.Text);
+        Assert.Equal([""], session.DisplayedContent!.Lines);
+        Assert.True(window.Handle(Key(ConsoleKey.V, ConsoleModifiers.Control)));
+        Assert.Equal(["€ф😀"], session.DisplayedContent.Lines);
+    }
+
+    [Fact]
+    public void Handle_VerticalMotionRetainsDesiredCellAndDialogRestoresFrameAndCursor()
+    {
+        using var session = Prepare(new Builder().WithFile("a", "\t界", "x", "abcdefg"));
+        var window = new MainWindow(session);
+        window.Render(80, 8);
+        window.Handle(Key(ConsoleKey.Enter));
+        window.Handle(Key(ConsoleKey.End));
+        window.Handle(Key(ConsoleKey.DownArrow));
+        window.Handle(Key(ConsoleKey.DownArrow));
+        Assert.Equal(new TextPosition(2, 6), session.Editor!.Caret);
+        window.Handle(Key(ConsoleKey.Spacebar));
+        Assert.Contains("\e[?25h", window.Render(80, 8));
+        window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        var dialog = window.Render(80, 8);
+        Assert.Contains("Discard", dialog);
+        Assert.Contains("\e[?25l", dialog);
+        window.Handle(Key(ConsoleKey.Escape));
+        var restored = window.Render(80, 8);
+        Assert.Contains("abcdef g", restored);
+        Assert.Contains("\e[?25h", restored);
+        Assert.False(session.ShouldQuit);
+        window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        Assert.Contains("Discard", window.Render(80, 8));
+        window.Handle(Key(ConsoleKey.RightArrow));
+        window.Handle(Key(ConsoleKey.Enter));
+        Assert.True(session.ShouldQuit);
+    }
+
+    [Fact]
+    public void Handle_RepeatedEnterCannotConfirmTheNextClosePromptUntilItHasBeenRendered()
+    {
+        using var session = Prepare(new Builder().WithFile("A.txt", "a").WithFile("B.txt", "b"));
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local");
+        session.Editor!.SaveError = SaveError.Conflict;
+        session.Undo();
+        window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt));
+        window.Handle(Key(ConsoleKey.DownArrow));
+        window.Handle(Key(ConsoleKey.Enter));
+        session.UpdateReads();
+        session.Insert("discard");
+        window.Render(80, 8);
+
+        window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        Assert.Contains("Unsaved changes", window.Render(80, 8));
+        window.Handle(Key(ConsoleKey.RightArrow));
+        Assert.True(window.HandleRepeated(Key(ConsoleKey.Enter), repeat: 2));
+        Assert.False(window.Handle(Key(ConsoleKey.Enter)));
+        Assert.False(session.ShouldQuit);
+        Assert.Equal("A.txt", Assert.Single(session.ClosePrompt!).Name);
+        Assert.Equal(2, session.Tabs.Count);
+        Assert.Contains("Close without saving", window.Render(80, 8));
+        Assert.True(window.Handle(Key(ConsoleKey.Enter)));
+        Assert.True(session.ShouldQuit);
+    }
+
+    [Fact]
+    public void Handle_ReloadChangesCloseTargets_ResetsChoiceAndPathScrollBeforeAcceptingEnter()
+    {
+        const string other = "longcommonprefix-longpath-B.txt";
+        using var session = Prepare(new Builder().WithFile("A.txt", "disk").WithFile(other, "b"));
+        var window = new MainWindow(session);
+        session.OpenSelected();
+        session.Insert("local");
+        session.Editor!.SaveError = SaveError.Conflict;
+        session.FocusTree();
+        session.MoveSelection(1);
+        session.OpenSelected();
+        session.UpdateReads();
+        session.Insert("other");
+        session.SwitchTab(-1);
+        session.RequestReload();
+        session.ResolveReload(true);
+        window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        Assert.Contains("Save All", window.Render(32, 6));
+        window.Handle(Key(ConsoleKey.PageDown));
+        window.Handle(Key(ConsoleKey.Home));
+        window.Handle(Key(ConsoleKey.RightArrow));
+        var oldDialog = window.Render(32, 6);
+        Assert.Contains("longcommonprefix", oldDialog);
+        Assert.Contains("Discard All", oldDialog);
+
+        session.UpdateReads();
+        Assert.False(window.Handle(Key(ConsoleKey.Enter)));
+        Assert.Equal(other, Assert.Single(session.ClosePrompt!).Name);
+        var newDialog = window.Render(32, 6);
+        Assert.Contains("longpath-B.txt", newDialog);
+        Assert.Contains(TerminalTheme.Cursor.Start + "Save" + TerminalTheme.Cursor.End, newDialog);
+        Assert.True(window.Handle(Key(ConsoleKey.Escape)));
+        Assert.False(session.ShouldQuit);
+        Assert.True(session.Tabs[1].IsModified);
+    }
+
+    [Fact]
+    public void Handle_ReloadRequiresAVisiblePromptAndConsumesTheEntireConfirmationKey()
+    {
+        using var session = Prepare(new Builder().WithFile("A.txt", "disk"));
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local ");
+        session.Editor!.SaveError = SaveError.Conflict;
+        window.Render(80, 8);
+
+        Assert.True(window.Handle(Key(ConsoleKey.R, ConsoleModifiers.Control)));
+        Assert.False(window.Handle(Key(ConsoleKey.Enter)));
+        session.UpdateReads();
+        Assert.True(session.ConfirmReload);
+        Assert.Equal(["local disk"], session.Editor.Content!.Lines);
+        Assert.Contains("Discard edits and reload?", window.Render(80, 8));
+        Assert.True(window.HandleRepeated(Key(ConsoleKey.Enter), repeat: 2));
+        session.UpdateReads();
+        Assert.Equal(["disk"], session.Editor.Content.Lines);
+        Assert.False(session.Editor.IsModified);
+    }
+
+    [Fact]
+    public void Render_HiddenCloseDialogCancelsPendingLoadingRefreshWithoutResizing()
+    {
+        var data = new Builder().WithFile("A.txt", "a").WithPendingFile("B.txt");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local");
+        window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt));
+        window.Render(80, 5);
+        window.Handle(Key(ConsoleKey.DownArrow));
+        window.Handle(Key(ConsoleKey.Spacebar));
+        window.Render(80, 5, now: 100);
+        Assert.Equal(40, window.NextRefresh(100));
+
+        window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        Assert.Contains("Resize", window.Render(80, 5, now: 110));
+        Assert.Equal(Timeout.Infinite, window.NextRefresh(110));
+        data.Pending.SetResult(new(["ready"]));
+        session.UpdateReads();
+        window.Render(80, 5, now: 150);
+        Assert.Null(session.PendingRead);
+        Assert.Equal(Timeout.Infinite, session.NextSaveDelay);
+        Assert.Equal(Timeout.Infinite, window.NextRefresh(6000));
+        Assert.Contains("Unsaved changes", window.Render(80, 8, now: 6000));
+    }
+
+    [Theory]
+    [InlineData(31, 8)]
+    [InlineData(80, 3)]
+    public void Handle_SmallWindowBlocksEditsEvenWithinResizeBatchButAllowsCleanQuit(int width, int height)
+    {
+        var data = new Builder().WithFile("a.txt", "original");
+        using var session = new ReadingSession(".", data);
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        window.Render(80, 8);
+        window.ObserveSize(width, height);
+        var x = new ConsoleKeyInfo('x', ConsoleKey.X, false, false, false);
+        Assert.False(window.Handle(x));
+        Assert.Contains("Ctrl+Q Quit", window.Render(width, height));
+        Assert.False(window.Handle(x));
+        Assert.False(window.Handle(Key(ConsoleKey.Delete)));
+        window.ObserveSize(80, 8);
+        Assert.False(window.Handle(x));
+        Assert.Equal(Timeout.Infinite, session.NextSaveDelay);
+        Assert.Contains("original", window.Render(80, 8));
+        Assert.True(window.Handle(x));
+        Assert.True(window.Handle(Key(ConsoleKey.Z, ConsoleModifiers.Control)));
+        window.Render(width, height);
+        Assert.True(window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control)));
+        Assert.True(session.ShouldQuit);
+    }
+
+    [Fact]
+    public void Handle_ResizeAndQuitInOneBatchCannotConfirmAnInvisibleDialog()
+    {
+        using var session = Prepare(new Builder().WithFile("a.txt", "original"));
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local ");
+        window.Render(80, 8);
+
+        window.ObserveSize(80, 4);
+        Assert.True(window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control)));
+        window.ObserveSize(80, 8);
+        Assert.False(window.Handle(Key(ConsoleKey.Enter)));
+        Assert.Null(session.PendingRead);
+        Assert.Contains("Unsaved changes", window.Render(80, 8));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Handle_HiddenDialogRequiresResizeBeforeConfirmation(bool reload)
+    {
+        using var session = Prepare(new Builder().WithFile("a.txt", "original"));
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local ");
+        window.Render(80, 8);
+        if (reload)
+        {
+            session.Editor!.SaveError = SaveError.Conflict;
+            window.Handle(Key(ConsoleKey.R, ConsoleModifiers.Control));
+            Assert.Contains("Reload", window.Render(80, 8));
+        }
+        var small = window.Render(31, 8);
+        if (!reload)
+        {
+            Assert.True(window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control)));
+            small = window.Render(31, 8);
+        }
+        Assert.Contains("Resize", small);
+        Assert.False(window.Handle(Key(ConsoleKey.RightArrow)));
+        Assert.False(window.Handle(Key(ConsoleKey.Enter)));
+        Assert.False(session.ShouldQuit);
+        Assert.Null(session.PendingRead);
+        Assert.Contains(reload ? "Reload" : "Unsaved changes", window.Render(80, 8));
+        Assert.True(window.Handle(Key(ConsoleKey.Escape)));
+        Assert.Contains("local original", window.Render(80, 8));
+    }
+
+    [Fact]
+    public void Handle_HiddenSaveFailureMarksOverflowAndOffersShortcutWhenQuitIsBlocked()
+    {
+        var data = new Builder().WithFile("aaa.txt", "a").WithFile("bbb.txt", "b")
+            .WithFile("ccc.txt", "c").WithFile("ddd.txt", "d");
+        var writer = new DelayedWriter();
+        using var session = new ReadingSession(".", data, writer);
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local");
+        for (var i = 0; i < 3; i++)
+        {
+            window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt));
+            window.Handle(Key(ConsoleKey.DownArrow));
+            window.Handle(Key(ConsoleKey.Enter));
+            session.UpdateReads();
+        }
+        Assert.Contains("…", window.Render(40, 8));
+        writer.Pending.SetResult(new(Error: SaveError.Conflict));
+        session.UpdateReads();
+        Assert.Contains(TerminalTheme.Error + "!", window.Render(40, 8));
+        Assert.True(window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control)));
+        var blocked = window.Render(40, 8);
+        Assert.Contains("Alt+E", blocked);
+        Assert.Contains("File conflict", blocked);
+        Assert.Contains("aaa.txt", blocked);
+        Assert.False(session.ShouldQuit);
+        Assert.True(window.Handle(Key(ConsoleKey.E, ConsoleModifiers.Alt)));
+        Assert.Equal("aaa.txt", session.Editor!.Name);
+        Assert.Contains("locala", window.Render(40, 8));
+        Assert.True(session.Undo());
+        window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        Assert.Contains("Close without saving", window.Render(80, 8));
+        window.Handle(Key(ConsoleKey.Enter));
+        Assert.True(session.ShouldQuit);
+    }
+
+    [Fact]
+    public void Handle_NarrowGroupDialogShowsDistinctNamesAndScrollsFullPathsWithoutChangingChoice()
+    {
+        const string dir = "longcommonprefix-longpath";
+        var data = new Builder().WithDirectory(dir).WithChildren(dir, "file1", "file2");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        session.ExpandOrEnterSelected();
+        session.UpdateReads();
+        for (var i = 0; i < 2; i++)
+        {
+            session.MoveSelection(1);
+            session.OpenSelected();
+            session.UpdateReads();
+            session.Insert("local");
+            session.FocusTree();
+        }
+        session.Quit();
+        var dialog = window.Render(32, 7);
+        Assert.Contains("file1", dialog);
+        Assert.Contains("file2", dialog);
+        window.Handle(Key(ConsoleKey.Home));
+        Assert.Contains("longcommonprefix", window.Render(32, 7));
+        window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Shift));
+        Assert.Contains("onprefix-longpat…", window.Render(32, 7));
+        window.Handle(Key(ConsoleKey.LeftArrow, ConsoleModifiers.Shift));
+        Assert.Contains("longcommonprefix", window.Render(32, 7));
+        window.Handle(Key(ConsoleKey.End));
+        Assert.Contains("file2", window.Render(32, 7));
+        window.Handle(Key(ConsoleKey.Enter));
+        Assert.False(session.ShouldQuit);
+        Assert.NotNull(session.PendingRead);
+    }
+
+    [Fact]
+    public void Render_NarrowGroupDialogDistinguishesTheSameNameInDifferentDirectories()
+    {
+        var data = new Builder().WithDirectory("longcommonprefix-one").WithDirectory("longcommonprefix-two")
+            .WithChildren("longcommonprefix-one", "same.cs").WithChildren("longcommonprefix-two", "same.cs");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        for (var i = 0; i < 2; i++)
+        {
+            session.ExpandOrEnterSelected();
+            session.UpdateReads();
+            session.MoveSelection(1);
+            session.OpenSelected();
+            session.UpdateReads();
+            session.Insert("local");
+            session.FocusTree();
+            session.MoveSelection(1);
+        }
+        session.Quit();
+        var dialog = window.Render(32, 7);
+        Assert.Contains(Path.Combine("one", "same.cs"), dialog);
+        Assert.Contains(Path.Combine("two", "same.cs"), dialog);
+    }
+
+    [Fact]
+    public void Render_LongConflictPathKeepsRecoveryActionsVisibleBeforeAndAfterAltE()
+    {
+        const string name = "CustomerOrderExpirationNotificationHandler.cs";
+        const string notice = "File conflict  Ctrl+C copy  Ctrl+R reload  Ctrl+S retry  …tificationHandler.cs";
+        var data = new Builder().WithDirectory("repo").WithChildren("repo", [name, "B.txt"]);
+        using var session = new ReadingSession(".", data);
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.RightArrow));
+        session.UpdateReads();
+        window.Handle(Key(ConsoleKey.RightArrow));
+        window.Handle(Key(ConsoleKey.Enter));
+        session.UpdateReads();
+        session.Insert("local ");
+        session.Editor!.SaveError = SaveError.Conflict;
+
+        Assert.Contains(notice, window.Render(80, 8));
+        window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt));
+        window.Handle(Key(ConsoleKey.DownArrow));
+        window.Handle(Key(ConsoleKey.Enter));
+        session.UpdateReads();
+        window.Render(40, 8);
+        window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        Assert.Contains("Alt+E  File conflict  …", window.Render(40, 8));
+        window.Render(80, 8);
+        Assert.True(window.Handle(Key(ConsoleKey.E, ConsoleModifiers.Alt)));
+        Assert.Contains(notice, window.Render(80, 8));
+        Assert.Contains("Ctrl+C Ctrl+R Ctrl+S", window.Render(40, 8));
+        Assert.Contains("Ctrl+C Ctrl+R", window.Render(32, 8));
+    }
+
+    private sealed class DelayedWriter : IFileWriter
+    {
+        public TaskCompletionSource<SaveResult> Pending { get; } = new();
+        public Task<SaveResult> SaveAsync(string path, FilePreview snapshot, string expectedVersion) => Pending.Task;
+    }
+
+    private sealed class Clipboard : IClipboard
+    {
+        public string? Text { get; set; }
+        public bool Fail { get; set; }
+
+        public bool Copy(string text)
+        {
+            if (Fail)
+                return false;
+            Text = text;
+            return true;
+        }
+
+        public string? Paste() => Text;
+    }
+
     private static ReadingSession Prepare(Builder data)
     {
-        var session = new ReadingSession(".", data);
+        var session = new ReadingSession(".", data, settings: new(false));
         session.UpdateReads();
         return session;
     }
@@ -931,7 +1494,7 @@ public sealed class MainWindowTests
             var entries = fileNames.Select(name => new ProjectEntry(name, $"{dir}/{name}", false)).ToArray();
             _directories[dir] = Task.FromResult(new DirectoryListing(dir, entries));
             foreach (var entry in entries)
-                _files[entry.Path] = Task.FromResult(new FilePreview([entry.Name]));
+                _files[entry.Path] = Task.FromResult(new FilePreview([entry.Name], Version: "loaded"));
             return this;
         }
 
@@ -942,7 +1505,7 @@ public sealed class MainWindowTests
                 .ToArray();
             _directories[dir] = Task.FromResult(new DirectoryListing(dir, entries));
             foreach (var name in fileNames)
-                _files[$"{dir}/{name}"] = Task.FromResult(new FilePreview([name]));
+                _files[$"{dir}/{name}"] = Task.FromResult(new FilePreview([name], Version: "loaded"));
             return this;
         }
 
@@ -955,14 +1518,14 @@ public sealed class MainWindowTests
         public Builder WithFile(string name, params string[] lines)
         {
             _rootEntries.Add(new ProjectEntry(name, name, false));
-            _files.Add(name, Task.FromResult(new FilePreview(lines)));
+            _files.Add(name, Task.FromResult(new FilePreview(lines, Version: "loaded")));
             return this;
         }
 
         public Builder WithLines(string name, IReadOnlyList<string> lines)
         {
             _rootEntries.Add(new ProjectEntry(name, name, false));
-            _files.Add(name, Task.FromResult(new FilePreview(lines)));
+            _files.Add(name, Task.FromResult(new FilePreview(lines, Version: "loaded")));
             return this;
         }
 

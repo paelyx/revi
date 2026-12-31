@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using Paelyx.Revi.Application;
 
@@ -5,8 +6,6 @@ namespace Paelyx.Revi.FileSystem;
 
 public sealed class ProjectReader : IProjectReader
 {
-    private const int MaxPreviewBytes = 2 * 1024 * 1024;
-    private static readonly UTF8Encoding Utf8 = new(false, true);
     private static readonly UnicodeEncoding Utf16Le = new(false, false, true);
     private static readonly UnicodeEncoding Utf16Be = new(true, false, true);
     private static readonly UTF32Encoding Utf32Le = new(false, false, true);
@@ -67,7 +66,7 @@ public sealed class ProjectReader : IProjectReader
         {
             using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var length = stream.Length;
-            if (length > MaxPreviewBytes)
+            if (length > FilePreview.MaxBytes)
                 return new([], ReadError.TooLarge);
 
             // Limit the snapshot even if another process keeps appending to the file.
@@ -83,7 +82,9 @@ public sealed class ProjectReader : IProjectReader
             }
 
             token.ThrowIfCancellationRequested();
-            var data = bytes.AsMemory(0, count);
+            if (count != length || stream.Length != length)
+                return new([], ReadError.Incomplete);
+            var data = bytes.AsMemory();
             // Both little-endian BOMs start with FF FE, so check UTF-32 before UTF-16.
             // NULs are normal in UTF-16/32.
             Encoding? encoding = data.Span switch
@@ -106,12 +107,13 @@ public sealed class ProjectReader : IProjectReader
                     return new([], ReadError.Binary);
                 if (data.Span.StartsWith(Encoding.UTF8.Preamble))
                     offset = Encoding.UTF8.Preamble.Length;
-                if (Utf8Lines.TryCreate(data[offset..], token) is { } indexed)
-                    return new(indexed);
-                encoding = Utf8;
+                var indexed = new Utf8Lines(data[offset..], token);
+                var version = Convert.ToHexString(SHA256.HashData(bytes));
+                return new(indexed, Version: version, HasBom: offset > 0, NewLine: indexed.NewLine,
+                    ReadOnlyReason: CheckWriteAccess(path)) { Utf8ByteCount = count };
             }
 
-            // Decode BOM-marked UTF-16/32 and unusually long lines on the worker.
+            // Decode BOM-marked UTF-16/32 on the worker.
             using var reader = new StreamReader(
                 new MemoryStream(bytes, offset, count - offset, writable: false),
                 encoding,
@@ -125,11 +127,26 @@ public sealed class ProjectReader : IProjectReader
                 lines.Add(line);
             }
 
-            return new(lines);
+            return new(lines, ReadOnlyReason: ReadError.UnsupportedEncoding);
         }
         catch (Exception ex) when (MapError(ex) is { } error)
         {
             return new([], error);
+        }
+    }
+
+    private static ReadError? CheckWriteAccess(string path)
+    {
+        try
+        {
+            if ((File.GetAttributes(path) & (FileAttributes.ReadOnly | FileAttributes.ReparsePoint)) != 0)
+                return ReadError.AccessDenied;
+            using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            return null;
+        }
+        catch (Exception ex) when (MapError(ex) is not null)
+        {
+            return ReadError.AccessDenied;
         }
     }
 

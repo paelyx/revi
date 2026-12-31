@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
+using Paelyx.Revi.Application;
 
 namespace Paelyx.Revi.Terminal;
 
@@ -9,6 +10,8 @@ internal sealed class WindowsConsole : IDisposable
     private const int WindowInput = 0x08;
     private const int MouseInput = 0x10;
     private const int ProcessedInput = 0x01;
+    private const int LineInput = 0x02;
+    private const int EchoInput = 0x04;
     private const int VirtualTerminalInput = 0x200;
     private const int ProcessedOutput = 0x01;
     private const int VirtualTerminalProcessing = 0x04;
@@ -34,11 +37,11 @@ internal sealed class WindowsConsole : IDisposable
         _signals = [_ready, _readReady];
         try
         {
-            if (!SetConsoleMode(_input, (_inputMode | WindowInput) & ~(ProcessedInput | MouseInput | VirtualTerminalInput))
+            if (!SetConsoleMode(_input, (_inputMode | WindowInput) & ~(ProcessedInput | LineInput | EchoInput | MouseInput | VirtualTerminalInput))
                 || !SetConsoleMode(_output, _outputMode | ProcessedOutput | VirtualTerminalProcessing))
                 throw new Win32Exception();
 
-            Write("\e[?1049h\e[?25l");
+            Write("\e[?1049h\e[?25l\e[?1004h");
             _entered = true;
             Console.Title = "Revi";
         }
@@ -61,6 +64,50 @@ internal sealed class WindowsConsole : IDisposable
             frame = frame[written..];
         }
     }
+
+    [StructLayout(LayoutKind.Explicit, Size = 20)]
+    private struct InputRecord
+    {
+        [FieldOffset(0)] public ushort Type;
+        [FieldOffset(4)] public int Down;
+        [FieldOffset(4)] public short Width;
+        [FieldOffset(6)] public short Height;
+        [FieldOffset(8)] public ushort Repeat;
+        [FieldOffset(10)] public ushort Key;
+        [FieldOffset(14)] public ushort Character;
+        [FieldOffset(16)] public uint State;
+    }
+
+    private readonly InputRecord[] _batch = new InputRecord[64];
+
+    public (bool Changed, int Width, int Height) ReadInput(MainWindow window, ReadingSession session)
+    {
+        var count = 0;
+        if (_ready.WaitOne(0) && !ReadConsoleInputW(_input, _batch, _batch.Length, out count))
+            throw new Win32Exception();
+
+        var width = Console.WindowWidth;
+        var height = Console.WindowHeight;
+        window.ObserveSize(width, height);
+        var changed = false;
+        for (var i = 0; i < count && !session.ShouldQuit; i++)
+        {
+            var record = _batch[i];
+            if (record.Type == 4)
+                window.ObserveSize(record.Width, record.Height);
+            if (record.Type == 16 && record.Down == 0)
+                session.LostFocus();
+            if (record.Type != 1 || record.Down == 0 || record.Key > 255)
+                continue;
+            var key = new ConsoleKeyInfo((char)record.Character, (ConsoleKey)record.Key,
+                (record.State & 16) != 0, (record.State & 3) != 0, (record.State & 12) != 0);
+            changed |= record.Repeat == 1 ? window.Handle(key) : window.HandleRepeated(key, record.Repeat);
+        }
+        return (changed, width, height);
+    }
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool ReadConsoleInputW(nint input, [Out] InputRecord[] records, int length, out int count);
 
     public void Wait(Task? read, int timeout)
     {
@@ -91,7 +138,7 @@ internal sealed class WindowsConsole : IDisposable
         {
             if (_entered)
             {
-                Write("\e[?2026l\e[0m\e[?1049l\e[?25h");
+                Write("\e[?2026l\e[0m\e[?1004l\e[?1049l\e[?25h");
                 Console.Title = _title;
             }
         }

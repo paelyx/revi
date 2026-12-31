@@ -101,7 +101,7 @@ public sealed class ProjectReaderTests
         File.WriteAllText(path, "changed");
 
         Assert.Equal("👩‍💻", preview.Lines[4]);
-        Assert.Equal(["", "Привет", "界", "", "👩‍💻"], preview.Lines);
+        Assert.Equal(["", "Привет", "界", "", "👩‍💻", ""], preview.Lines);
     }
 
     [Fact]
@@ -141,7 +141,7 @@ public sealed class ProjectReaderTests
         var preview = await _reader.ReadFileAsync(data.PathOf("test"), CancellationToken.None);
 
         Assert.Equal(expected, preview.Error);
-        Assert.Empty(preview.Lines);
+        Assert.Equal(expected is null ? [""] : Array.Empty<string>(), preview.Lines);
     }
 
     [Fact]
