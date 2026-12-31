@@ -12,6 +12,62 @@ internal sealed class TokenRanges(TextSpan[] lines, CancellationToken cancellati
     private readonly List<HighlightSpan>?[] _spans = new List<HighlightSpan>?[lines.Length];
     private int _row;
 
+    public static HighlightLines? TryEdit(HighlightLines colors, DocumentChange change, string updatedLine)
+    {
+        var line = change.Start.Line;
+        var spans = colors[line];
+        // Bound both the scan and the immutable copy on the input thread.
+        if (line != change.End.Line || change.LineDelta != 0 || spans.Length > 512 || change.Inserted.Length > 1024
+            || change.Inserted.AsSpan().ContainsAny("\r\n\u0085\u2028\u2029"))
+            return null;
+
+        var delta = change.Inserted.Length - (change.End.Column - change.Start.Column);
+        for (var i = 0; i < spans.Length; i++)
+        {
+            var span = spans[i];
+            if (change.Start.Column < span.Start)
+                break;
+            if (change.End.Column > span.End || !CanResize(span, change.Start.Column, updatedLine, delta))
+                continue;
+
+            if (delta == 0)
+                return colors;
+            var edited = spans.ToBuilder();
+            edited[i] = span with { End = span.End + delta };
+            for (var j = i + 1; j < spans.Length; j++)
+                edited[j] = new(spans[j].Start + delta, spans[j].End + delta, spans[j].Kind);
+            return new(colors.FirstLine, colors.Lines.SetItem(line - colors.FirstLine, edited.MoveToImmutable()));
+        }
+        return null;
+    }
+
+    private static bool CanResize(HighlightSpan span, int start, string line, int delta)
+    {
+        var end = span.End + delta;
+        if (span.Kind == HighlightKind.LineComment)
+        {
+            // Preserve the delimiter and avoid turning //// into a documentation comment.
+            return start >= span.Start + 2 && end == line.Length && !line.AsSpan(span.Start).StartsWith("///");
+        }
+
+        // Keep the first character (including any @ escape) and the original token boundary.
+        if (start == span.Start || end <= span.Start || end - span.Start > 128)
+            return false;
+        var text = line.AsSpan(span.Start, end - span.Start);
+        if (span.Kind == HighlightKind.Number)
+            return !text.ContainsAnyExceptInRange('0', '9')
+                && (end == line.Length || !SyntaxFacts.IsIdentifierPartCharacter(line[end]));
+
+        if (span.Kind is not (HighlightKind.Local or HighlightKind.Member or HighlightKind.Method)
+            || !char.IsAsciiLetter(text[0]))
+            return false;
+        foreach (var ch in text)
+            if (!char.IsAsciiLetterOrDigit(ch) && ch != '_')
+                return false;
+        var name = text.ToString();
+        return SyntaxFacts.GetKeywordKind(name) == SyntaxKind.None && SyntaxFacts.GetContextualKeywordKind(name) == SyntaxKind.None;
+    }
+
     public static void Extract(SyntaxNode root, TextSpan[] lines, Span<ImmutableArray<HighlightSpan>> rows, CancellationToken token)
     {
         var ranges = new TokenRanges(lines, token);
@@ -38,8 +94,8 @@ internal sealed class TokenRanges(TextSpan[] lines, CancellationToken cancellati
                 continue;
             if (item.FullSpan.Start >= lines[^1].End)
                 break;
-            if (item.IsDirective)
-                Add(item.Span, HighlightKind.Directive);
+            if (item.IsDirective && item.GetStructure() is DirectiveTriviaSyntax directive)
+                AddDirective(directive);
             else if (item.IsKind(SyntaxKind.SingleLineCommentTrivia))
                 Add(item.Span, HighlightKind.LineComment);
             else if (item.Kind() is SyntaxKind.MultiLineCommentTrivia
@@ -50,6 +106,20 @@ internal sealed class TokenRanges(TextSpan[] lines, CancellationToken cancellati
                 foreach (var token in skipped.DescendantTokens())
                     AddToken(token);
         }
+    }
+
+    private void AddDirective(DirectiveTriviaSyntax directive)
+    {
+        var start = directive.SpanStart;
+        foreach (var trivia in directive.DescendantTrivia())
+        {
+            if (trivia.Kind() is not (SyntaxKind.SingleLineCommentTrivia or SyntaxKind.MultiLineCommentTrivia))
+                continue;
+            Add(TextSpan.FromBounds(start, trivia.SpanStart), HighlightKind.Directive);
+            Add(trivia.Span, trivia.IsKind(SyntaxKind.SingleLineCommentTrivia) ? HighlightKind.LineComment : HighlightKind.Comment);
+            start = trivia.Span.End;
+        }
+        Add(TextSpan.FromBounds(start, directive.Span.End), HighlightKind.Directive);
     }
 
     private void AddToken(SyntaxToken token)
@@ -83,6 +153,9 @@ internal sealed class TokenRanges(TextSpan[] lines, CancellationToken cancellati
                 return HighlightKind.Method;
             case PropertyDeclarationSyntax or VariableDeclaratorSyntax { Parent.Parent: FieldDeclarationSyntax }:
                 return HighlightKind.Member;
+            case VariableDeclaratorSyntax { Parent.Parent: LocalDeclarationStatementSyntax }:
+                // Keep the token boundaries for edits even though locals use the base color.
+                return HighlightKind.Local;
             case IdentifierNameSyntax { IsVar: true } name when token.Text == "var"
                 && (name.Parent is VariableDeclarationSyntax { Parent: not FieldDeclarationSyntax }
                     or DeclarationExpressionSyntax or ForEachStatementSyntax or RefTypeSyntax):
@@ -96,7 +169,11 @@ internal sealed class TokenRanges(TextSpan[] lines, CancellationToken cancellati
                     _ => simple
                 };
                 if (target.Parent is InvocationExpressionSyntax invocation && invocation.Expression == target)
+                {
+                    if (target is IdentifierNameSyntax && token.Text == "nameof" && invocation.ArgumentList.Arguments.Count == 1)
+                        return null;
                     return HighlightKind.Method;
+                }
                 break;
         }
         return null;

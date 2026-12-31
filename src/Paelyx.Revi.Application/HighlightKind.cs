@@ -10,5 +10,6 @@ public enum HighlightKind
     Number,
     Directive,
     Method,
-    Member
+    Member,
+    Local
 }

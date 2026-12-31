@@ -117,6 +117,8 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         _renderedContentVersion = session.ContentVersion;
         _hasContent = session.DisplayedContent is { Error: null, Lines.Count: > 0 };
         _cursor = null;
+        if (session.Editor is null || session.Editor != _tabBarActiveTab)
+            _editorRows = [];
         DrawTabs(left + 2, right);
         if (Dialog)
             DrawDialog(left + 2, right);

@@ -1,4 +1,5 @@
 using Paelyx.Revi.Application;
+using Paelyx.Revi.Highlighting;
 using Xunit;
 
 namespace Paelyx.Revi.Host.Tests;
@@ -2816,6 +2817,91 @@ public sealed class ReadingSessionTests
     }
 
     [Fact]
+    public async Task Highlights_ScrollingDuringFirstParsePublishesOnlyTheLastWindow()
+    {
+        using var parser = new RecordingParser(paused: true);
+        var data = new Builder().WithFiles("A.cs");
+        using var session = PrepareEditor(data, lines: Enumerable.Repeat("int x;", 100).ToArray(),
+            highlighter: new CSharpHighlighter(parser.Parse));
+        session.HighlightVisibleLines(2);
+        await parser.WaitForStartAsync();
+        foreach (var delta in new[] { 20, 50, -10 })
+        {
+            session.ActiveTab!.Scroll(delta, 2);
+            Assert.Null(session.HighlightVisibleLines(2));
+        }
+        parser.Resume();
+        var obsolete = session.PendingRead!;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => obsolete.WaitAsync(RecordingParser.Timeout));
+        Assert.False(session.UpdateReads());
+        Assert.Null(session.HighlightVisibleLines(2));
+        await session.PendingRead!.WaitAsync(RecordingParser.Timeout);
+        Assert.True(session.UpdateReads());
+        var latest = session.HighlightVisibleLines(2)!;
+        Assert.Equal(56, latest.FirstLine);
+        Assert.Equal(HighlightKind.Keyword, latest[60][0].Kind);
+        Assert.Equal((1, 1, 0), (parser.Started, parser.Completed, parser.Canceled));
+        Assert.Null(session.PendingRead);
+    }
+
+    [Fact]
+    public async Task Highlights_ClosingDuringParseCancelsWorkBeforeOpeningTextFile()
+    {
+        using var parser = new RecordingParser(paused: true);
+        var highlighter = new CSharpHighlighter(parser.Parse);
+        var data = new Builder().WithFiles("A.cs", "B.txt");
+        using var session = PrepareEditor(data, lines: ["int x;"], highlighter: highlighter);
+        session.HighlightVisibleLines(2);
+        await parser.WaitForStartAsync();
+        var pending = session.PendingRead!;
+        session.CloseActiveTab();
+        OpenNext(data, session);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(RecordingParser.Timeout));
+        session.UpdateReads();
+        Assert.Equal("B.txt", session.ActiveTab!.Name);
+        Assert.Null(session.HighlightVisibleLines(2));
+        Assert.Null(session.PendingRead);
+        Assert.Equal((1, 0, 1), (parser.Started, parser.Completed, parser.Canceled));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Highlights_ClosingOrDismissingUnopenedPreviewReleasesTheCachedTree(bool open)
+    {
+        using var parser = new RecordingParser();
+        var highlighter = new CSharpHighlighter(parser.Parse);
+        var data = new Builder().WithFiles("A.txt", "B.cs");
+        using var session = PrepareEditor(data, highlighter: highlighter);
+        session.FocusTree();
+        session.MoveSelection(1);
+        session.PreviewSelected();
+        data.CompleteFileRead(1, ["int x;"]);
+        session.UpdateReads();
+        var snapshot = session.Preview!.Snapshot!.Value;
+        session.HighlightVisibleLines(2);
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        session.UpdateReads();
+        var colors = session.HighlightVisibleLines(2);
+        if (open)
+        {
+            session.OpenSelected();
+            Assert.Same(colors, session.HighlightVisibleLines(2));
+            session.CloseActiveTab();
+        }
+        else
+        {
+            session.EscapeTree();
+        }
+
+        Assert.Equal("A.txt", session.ActiveTab!.Name);
+        Assert.Null(session.HighlightVisibleLines(2));
+        Assert.Null(session.PendingRead);
+        await highlighter.HighlightAsync(new(snapshot, 0, 1, []), default);
+        Assert.Equal((2, 2, 0), (parser.Started, parser.Completed, parser.Canceled));
+    }
+
+    [Fact]
     public void Highlights_TypingInLineCommentKeepsFollowingRowsAndLimitsPendingChanges()
     {
         var data = new Builder().WithFiles("A.cs");
@@ -2897,6 +2983,11 @@ public sealed class ReadingSessionTests
 
     private sealed class Builder : TimeProvider, IProjectReader, IFileWriter, ISyntaxHighlighter
     {
+        private readonly CSharpHighlighter _highlighter = new();
+
+        public HighlightLines? TryEdit(HighlightLines colors, DocumentChange change, string updatedLine) =>
+            _highlighter.TryEdit(colors, change, updatedLine);
+
         public List<(HighlightRequest Request, CancellationToken Token, TaskCompletionSource<HighlightLines> Source)>
             Highlights { get; } = [];
 

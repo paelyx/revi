@@ -160,6 +160,7 @@ public sealed partial class ReadingSession
             _tabs.RemoveAt(index);
             if (ActiveTab == tab)
                 ActiveTab = _tabs.Count == 0 ? null : _tabs[Math.Min(index, _tabs.Count - 1)];
+            ReleaseHighlights(tab.DocumentId);
         }
         if (ActiveTab is null)
         {

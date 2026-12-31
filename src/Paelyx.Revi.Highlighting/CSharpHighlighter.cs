@@ -9,28 +9,51 @@ namespace Paelyx.Revi.Highlighting;
 
 public sealed class CSharpHighlighter : ISyntaxHighlighter
 {
-    // One session owns the adapter. Only the worker touches Roslyn or its cache.
-    private ParsedDocument? _document;
-    internal int FullParses { get; private set; }
-
-    public Task<HighlightLines> HighlightAsync(HighlightRequest request, CancellationToken token) =>
-        Task.Run(() => Highlight(request, token), token);
-
-    private HighlightLines Highlight(HighlightRequest request, CancellationToken token)
+    // The session owns the slot. A late worker can only update the slot it captured.
+    private sealed class Cache(Guid id)
     {
-        var snapshot = request.Snapshot;
-        if (_document?.Id != snapshot.DocumentId || _document.Revision != snapshot.Revision)
-        {
-            _document = UpdateTree(request, token);
-        }
-
-        return _document.GetLines(request.FirstLine, request.LineCount, token);
+        public Guid Id => id;
+        public ParsedDocument? Document { get; set; }
     }
 
-    private ParsedDocument UpdateTree(HighlightRequest request, CancellationToken token)
+    private Cache? _cache;
+    private readonly Func<SourceText, CancellationToken, SyntaxTree>? _parse;
+
+    public CSharpHighlighter() { }
+
+    internal CSharpHighlighter(Func<SourceText, CancellationToken, SyntaxTree> parse) => _parse = parse;
+
+    public void Release(Guid documentId)
+    {
+        if (_cache?.Id == documentId)
+            _cache = null;
+    }
+
+    public HighlightLines? TryEdit(HighlightLines colors, DocumentChange change, string updatedLine) =>
+        TokenRanges.TryEdit(colors, change, updatedLine);
+
+    public Task<HighlightLines> HighlightAsync(HighlightRequest request, CancellationToken token)
+    {
+        var id = request.Snapshot.DocumentId;
+        if (_cache?.Id != id)
+            _cache = new(id);
+        var cache = _cache;
+        return Task.Run(() => Highlight(cache, request, token), token);
+    }
+
+    private HighlightLines Highlight(Cache cache, HighlightRequest request, CancellationToken token)
+    {
+        if (cache.Document?.Revision != request.Snapshot.Revision)
+            cache.Document = UpdateTree(cache.Document, request, token);
+
+        var window = request.WindowCancellation;
+        return cache.Document.GetLines(request.FirstLine, request.LineCount, window.CanBeCanceled ? window : token);
+    }
+
+    private ParsedDocument UpdateTree(ParsedDocument? document, HighlightRequest request, CancellationToken token)
     {
         var snapshot = request.Snapshot;
-        if (_document?.Id == snapshot.DocumentId && _document.TryApply(request.Changes, snapshot.Revision, token) is { } updated)
+        if (document?.TryApply(request.Changes, snapshot.Revision, token) is { } updated)
             return updated;
 
         var file = snapshot.Content;
@@ -42,8 +65,7 @@ public sealed class CSharpHighlighter : ISyntaxHighlighter
         }
 
         var text = SourceText.From(source.ToString());
-        FullParses++;
-        var tree = CSharpSyntaxTree.ParseText(text, cancellationToken: token);
+        var tree = _parse is null ? CSharpSyntaxTree.ParseText(text, cancellationToken: token) : _parse(text, token);
         return new(snapshot.DocumentId, snapshot.Revision, tree, file.Lines.Count);
     }
 

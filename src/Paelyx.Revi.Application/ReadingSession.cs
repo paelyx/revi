@@ -62,7 +62,11 @@ public sealed partial class ReadingSession : IDisposable
         private set
         {
             if (field != value)
+            {
                 CancelHighlight();
+                if (field is { SourceTab: null, Snapshot: { } previous } && ActiveTab?.DocumentId != previous.DocumentId)
+                    ReleaseHighlights(previous.DocumentId);
+            }
             field = value;
         }
     }
@@ -184,6 +188,8 @@ public sealed partial class ReadingSession : IDisposable
                 continue;
             }
 
+            if (reloading)
+                ReleaseHighlights(tab.DocumentId);
             tab.ApplyRead(content);
             if (reloading && ClosePrompt?.Contains(tab) == true)
             {
@@ -797,9 +803,9 @@ public sealed partial class ReadingSession : IDisposable
             return false;
         if (ActiveTab?.Path != node.Entry.Path)
             Flush(ActiveTab);
-        var previousPreview = Preview;
+        // Transfer ownership of a ready preview before releasing its cache.
+        OpenTabForNode(node, Preview);
         ClearPreview();
-        OpenTabForNode(node, previousPreview);
         Focus = SessionFocus.Document;
         TreeVersion++;
         ContentVersion++;
@@ -854,8 +860,13 @@ public sealed partial class ReadingSession : IDisposable
 
         _disposed = true;
         CancelHighlight();
+        _highlight?.Window.Dispose();
         _highlight?.Cancellation.Dispose();
         _highlight = null;
+        if (Preview is { SourceTab: null, Snapshot: { } preview })
+            ReleaseHighlights(preview.DocumentId);
+        foreach (var tab in _tabs)
+            ReleaseHighlights(tab.DocumentId);
         CancelReveal();
         if (_rootRead is not null)
         {

@@ -24,6 +24,7 @@ internal static class TerminalTheme
         HighlightKind.Number => "\e[38;2;42;172;184m",
         HighlightKind.Method => "\e[38;2;87;170;247m",
         HighlightKind.Member => "\e[38;2;199;125;187m",
+        HighlightKind.Local => Code,
         _ => Code
     };
 

@@ -1463,6 +1463,49 @@ public sealed class MainWindowTests
     }
 
     [Fact]
+    public async Task Render_TypingInLocalNameAndNumberKeepsOtherRowsAndColorsInTheFirstFrame()
+    {
+        var data = new Builder().WithFile("A.cs", "int item0000 = 5;", "int var = 1;", "return 2;");
+        using var session = new ReadingSession(".", data, settings: new(false), highlighter: new CSharpHighlighter());
+        session.UpdateReads();
+        session.OpenSelected();
+        var window = new MainWindow(session);
+        window.Render(100, 8);
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        var frame = window.Render(100, 8, changed: session.UpdateReads());
+        Assert.Contains(TerminalTheme.Code + " var = ", frame);
+
+        foreach (var (column, input, name, number) in new[] { (8, "x", "itemx0000", "5"), (17, "2", "itemx0000", "52") })
+        {
+            session.MoveCaret(new(0, column), false);
+            Assert.True(session.Insert(input));
+            var edit = window.Render(100, 8);
+            Assert.Contains(TerminalTheme.Foreground(HighlightKind.Keyword) + "int" + TerminalTheme.Code + $" {name} = "
+                + TerminalTheme.Foreground(HighlightKind.Number) + number, edit);
+            Assert.DoesNotContain("var", edit);
+            Assert.DoesNotContain("return", edit);
+            Assert.Null(session.PendingRead);
+            Assert.Empty(window.Render(100, 8));
+        }
+
+        Assert.True(session.Undo());
+        Assert.Contains(TerminalTheme.Foreground(HighlightKind.Number) + "5" + TerminalTheme.Code + ";", window.Render(100, 8));
+        Assert.Null(session.PendingRead);
+        Assert.True(session.Undo(redo: true));
+        Assert.Contains(TerminalTheme.Foreground(HighlightKind.Number) + "52", window.Render(100, 8));
+        Assert.Null(session.PendingRead);
+
+        session.MoveCaret(new(0, 0), false);
+        session.Insert("/*");
+        Assert.Contains(TerminalTheme.Code + "return 2;", window.Render(100, 8));
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        var reparsed = window.Render(100, 8, changed: session.UpdateReads());
+        var comment = TerminalTheme.Foreground(HighlightKind.Comment);
+        Assert.Contains(comment + "/*int itemx0000 = 52;", reparsed);
+        Assert.Contains(comment + "return 2;", reparsed);
+    }
+
+    [Fact]
     public async Task Render_RecolorsUnchangedRowsAfterMultilineEditWithoutFurtherInput()
     {
         var data = new Builder().WithFile("A.cs", "//", "return 0;", "*/");

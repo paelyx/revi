@@ -2,7 +2,8 @@ namespace Paelyx.Revi.Application;
 
 public sealed partial class ReadingSession
 {
-    private sealed record Work(long Id, HighlightRequest Request, CancellationTokenSource Cancellation, Task<HighlightLines> Task);
+    private sealed record Work(long Id, HighlightRequest Request, CancellationTokenSource Cancellation,
+        CancellationTokenSource Window, Task<HighlightLines> Task);
 
     private readonly ISyntaxHighlighter? _highlighter;
     private readonly List<DocumentChange> _changes = [];
@@ -31,9 +32,8 @@ public sealed partial class ReadingSession
         _insertedLength += change.Inserted.Length;
         _changes.Add(change);
 
-        // A single-line comment has no outgoing lexical state. Edits strictly inside
-        // its body cannot change any other token, even in a large document.
-        if (_colored == (tab.DocumentId, change.Before) && _colors?.EditComment(change) is { } updated)
+        if (_colored == (tab.DocumentId, change.Before) && _colors is not null && change.LineDelta == 0
+            && _highlighter.TryEdit(_colors, change, tab.Content!.Lines[change.Start.Line]) is { } updated)
         {
             _colored = (tab.DocumentId, change.After);
             _colors = updated;
@@ -42,10 +42,32 @@ public sealed partial class ReadingSession
 
     private void CancelHighlight()
     {
+        _highlight?.Cancellation.Cancel();
+        CancelWindow();
+    }
+
+    private void CancelWindow()
+    {
         _wanted = null;
         _failed = false;
         _highlightId++;
-        _highlight?.Cancellation.Cancel();
+        _highlight?.Window.Cancel();
+    }
+
+    private void ReleaseHighlights(Guid documentId)
+    {
+        if (_colored.Document == documentId)
+        {
+            _colors = null;
+            _colored = default;
+        }
+        if (_changeDocument == documentId)
+        {
+            _changes.Clear();
+            _insertedLength = 0;
+            _changeDocument = default;
+        }
+        _highlighter?.Release(documentId);
     }
 
     public bool IsCSharp => (Preview?.Path ?? ActiveTab?.Path)?.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) == true;
@@ -65,13 +87,13 @@ public sealed partial class ReadingSession
         if (_failed || (ready is not null && ready.FirstLine <= first && ready.FirstLine + ready.Lines.Length >= end))
         {
             if (_wanted is not null)
-                CancelHighlight();
+                CancelWindow();
             return ready;
         }
 
         if (_wanted is null || _wanted.FirstLine > first || _wanted.FirstLine + _wanted.LineCount < end)
         {
-            CancelHighlight();
+            CancelWindow();
             var margin = 2 * Math.Min(rows, 256);
             var start = Math.Max(0, first - margin);
             var count = end - start + Math.Min(margin, file.Lines.Count - end);
@@ -85,7 +107,8 @@ public sealed partial class ReadingSession
     private void StartHighlight()
     {
         var cancellation = new CancellationTokenSource();
-        var request = _wanted!;
+        var window = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
+        var request = _wanted! with { WindowCancellation = window.Token };
         Task<HighlightLines> task;
         try
         {
@@ -95,7 +118,7 @@ public sealed partial class ReadingSession
         {
             task = Task.FromException<HighlightLines>(error);
         }
-        _highlight = new(_highlightId, request, cancellation, task);
+        _highlight = new(_highlightId, request, cancellation, window, task);
         _pendingDirty = true;
     }
 
@@ -106,6 +129,7 @@ public sealed partial class ReadingSession
 
         _highlight = null;
         _pendingDirty = true;
+        work.Window.Dispose();
         work.Cancellation.Dispose();
         if (work.Task.IsFaulted)
             _ = work.Task.Exception;
