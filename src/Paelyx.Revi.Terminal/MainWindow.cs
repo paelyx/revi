@@ -55,6 +55,8 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
 
         if (InputBlocked)
         {
+            _loadingAt = null;
+            _shownDialogVersion = -1;
             _cursor = null;
             _tabBarWidth = -1;
             _renderedTreeVersion = -1;
@@ -533,6 +535,9 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
 
     private void DrawDialog(int x, int width)
     {
+        // Opening a prompt always advances ContentVersion, even if it directly
+        // replaces another prompt in the same input batch.
+        _shownDialogVersion = session.ContentVersion;
         var targets = session.ClosePrompt;
         var group = targets?.Count > 1;
         string[] actions = session.ConfirmReload ? ["Reload", "Cancel"] :
@@ -573,16 +578,30 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         if (_notice is not null)
             return _notice;
         if (session.CloseBlockedBy is { SaveError: { } blocked } failed && failed != session.Editor)
-        {
-            var prefix = $"Alt+E  {SaveReason(blocked)}  ";
-            var path = prefix.Length + UnicodeCalculator.GetWidth(failed.Path) <= _width - 2 ? failed.Path : failed.RelativePath;
-            return prefix + path;
-        }
+            return WithPath($"Alt+E  {SaveReason(blocked)}", failed.Path);
         if (session.ActiveTab is { SaveError: { } error } tab)
-            return $"{SaveReason(error)}  {tab.Path}  Ctrl+S retry, Ctrl+C copy, Ctrl+R reload";
+        {
+            var reason = SaveReason(error);
+            const string actions = "Ctrl+C copy  Ctrl+R reload  Ctrl+S retry";
+            var room = _width - 2 - reason.Length - 2;
+            var hints = room >= actions.Length ? actions :
+                room >= "Ctrl+C Ctrl+R Ctrl+S".Length ? "Ctrl+C Ctrl+R Ctrl+S" : "Ctrl+C Ctrl+R";
+            return WithPath($"{reason}  {hints}", tab.Path);
+        }
         if (session.Editor?.Content?.ReadOnlyReason is { } reason)
             return reason == ReadError.AccessDenied ? "Read-only. No write access." : "Read-only. Editing requires UTF-8.";
         return session.Settings.Warning;
+    }
+
+    private string WithPath(string message, string path)
+    {
+        var space = _width - 2 - message.Length - 2;
+        if (space < 2)
+            return message;
+        var cells = TerminalText.Cell(path, path.Length);
+        if (cells > space)
+            path = "…" + TerminalText.Slice(path, space - 1, cells - space + 1, out _);
+        return $"{message}  {path}";
     }
 
     private static string SaveReason(SaveError error) => error switch

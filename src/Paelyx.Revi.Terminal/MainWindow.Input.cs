@@ -9,6 +9,7 @@ internal sealed partial class MainWindow
     private string? _notice;
     private int _choice;
     private int _firstPath;
+    private long _shownDialogVersion = -1;
     private bool Dialog => session.ConfirmReload || session.ClosePrompt is not null;
     private int _availableRows = int.MaxValue;
     private bool InputBlocked => _availableRows < (Dialog ? 6 : 4);
@@ -22,13 +23,26 @@ internal sealed partial class MainWindow
             _highSurrogate = null;
     }
 
-    public bool Handle(ConsoleKeyInfo key)
+    public bool Handle(ConsoleKeyInfo key, int repeat = 1)
+    {
+        // A single console record must never dismiss two prompts or type into
+        // the document that the prompt was covering.
+        if (Dialog && key.Key is ConsoleKey.Enter or ConsoleKey.Escape)
+            return HandleKey(key);
+
+        var changed = false;
+        for (var i = 0; i < repeat && !session.ShouldQuit; i++)
+            changed |= HandleKey(key);
+        return changed;
+    }
+
+    private bool HandleKey(ConsoleKeyInfo key)
     {
         if (InputBlocked)
             return !Dialog && key is { Key: ConsoleKey.Q, Modifiers: ConsoleModifiers.Control } && session.Quit();
 
         if (Dialog)
-            return HandleDialog(key);
+            return _shownDialogVersion == session.ContentVersion && HandleDialog(key);
 
         _choice = _firstPath = 0;
         if (!char.IsLowSurrogate(key.KeyChar))

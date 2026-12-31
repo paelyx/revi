@@ -65,6 +65,7 @@ Files without write access, reparse points and BOM-marked UTF-16/32 text are rea
 Loading, incomplete, binary, unsupported and oversized files cannot be edited.
 Revi preserves the BOM, mixed line endings and the final newline unless edited.
 Inserted lines use the most frequent ending, with ties going to the first one encountered.
+When an inserted break would merge with a neighboring CR or LF, Revi uses CRLF for that break.
 The default for a single line is LF. Tabs occupy up to four cells.
 
 Revi reads `settings.json` at startup. A `portable` file beside the executable selects that directory.
