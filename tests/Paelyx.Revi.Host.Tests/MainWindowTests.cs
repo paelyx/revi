@@ -1016,9 +1016,88 @@ public sealed class MainWindowTests
         Assert.Contains("\e[?25h", restored);
         Assert.False(session.ShouldQuit);
         window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        Assert.Contains("Discard", window.Render(80, 8));
         window.Handle(Key(ConsoleKey.RightArrow));
         window.Handle(Key(ConsoleKey.Enter));
         Assert.True(session.ShouldQuit);
+    }
+
+    [Fact]
+    public void Handle_RepeatedEnterCannotConfirmTheNextClosePromptUntilItHasBeenRendered()
+    {
+        using var session = Prepare(new Builder().WithFile("A.txt", "a").WithFile("B.txt", "b"));
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local");
+        session.Editor!.SaveError = SaveError.Conflict;
+        session.Undo();
+        window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt));
+        window.Handle(Key(ConsoleKey.DownArrow));
+        window.Handle(Key(ConsoleKey.Enter));
+        session.UpdateReads();
+        session.Insert("discard");
+        window.Render(80, 8);
+
+        window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        Assert.Contains("Unsaved changes", window.Render(80, 8));
+        window.Handle(Key(ConsoleKey.RightArrow));
+        Assert.True(window.HandleRepeated(Key(ConsoleKey.Enter), repeat: 2));
+        Assert.False(window.Handle(Key(ConsoleKey.Enter)));
+        Assert.False(session.ShouldQuit);
+        Assert.Equal("A.txt", Assert.Single(session.ClosePrompt!).Name);
+        Assert.Equal(2, session.Tabs.Count);
+        Assert.Contains("Close without saving", window.Render(80, 8));
+        Assert.True(window.Handle(Key(ConsoleKey.Enter)));
+        Assert.True(session.ShouldQuit);
+    }
+
+    [Fact]
+    public void Handle_ReloadRequiresAVisiblePromptAndConsumesTheEntireConfirmationKey()
+    {
+        using var session = Prepare(new Builder().WithFile("A.txt", "disk"));
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local ");
+        session.Editor!.SaveError = SaveError.Conflict;
+        window.Render(80, 8);
+
+        Assert.True(window.Handle(Key(ConsoleKey.R, ConsoleModifiers.Control)));
+        Assert.False(window.Handle(Key(ConsoleKey.Enter)));
+        session.UpdateReads();
+        Assert.True(session.ConfirmReload);
+        Assert.Equal(["local disk"], session.Editor.Content!.Lines);
+        Assert.Contains("Discard edits and reload?", window.Render(80, 8));
+        Assert.True(window.HandleRepeated(Key(ConsoleKey.Enter), repeat: 2));
+        session.UpdateReads();
+        Assert.Equal(["disk"], session.Editor.Content.Lines);
+        Assert.False(session.Editor.IsModified);
+    }
+
+    [Fact]
+    public void Render_HiddenCloseDialogCancelsPendingLoadingRefreshWithoutResizing()
+    {
+        var data = new Builder().WithFile("A.txt", "a").WithPendingFile("B.txt");
+        using var session = Prepare(data);
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local");
+        window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt));
+        window.Render(80, 5);
+        window.Handle(Key(ConsoleKey.DownArrow));
+        window.Handle(Key(ConsoleKey.Spacebar));
+        window.Render(80, 5, now: 100);
+        Assert.Equal(40, window.NextRefresh(100));
+
+        window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        Assert.Contains("Resize", window.Render(80, 5, now: 110));
+        Assert.Equal(Timeout.Infinite, window.NextRefresh(110));
+        data.Pending.SetResult(new(["ready"]));
+        session.UpdateReads();
+        window.Render(80, 5, now: 150);
+        Assert.Null(session.PendingRead);
+        Assert.Equal(Timeout.Infinite, session.NextSaveDelay);
+        Assert.Equal(Timeout.Infinite, window.NextRefresh(6000));
+        Assert.Contains("Unsaved changes", window.Render(80, 8, now: 6000));
     }
 
     [Theory]
@@ -1134,6 +1213,38 @@ public sealed class MainWindowTests
         Assert.Contains("Close without saving", window.Render(80, 8));
         window.Handle(Key(ConsoleKey.Enter));
         Assert.True(session.ShouldQuit);
+    }
+
+    [Fact]
+    public void Render_LongConflictPathKeepsRecoveryActionsVisibleBeforeAndAfterAltE()
+    {
+        const string name = "CustomerOrderExpirationNotificationHandler.cs";
+        const string notice = "File conflict  Ctrl+C copy  Ctrl+R reload  Ctrl+S retry  …tificationHandler.cs";
+        var data = new Builder().WithDirectory("repo").WithChildren("repo", [name, "B.txt"]);
+        using var session = new ReadingSession(".", data);
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.RightArrow));
+        session.UpdateReads();
+        window.Handle(Key(ConsoleKey.RightArrow));
+        window.Handle(Key(ConsoleKey.Enter));
+        session.UpdateReads();
+        session.Insert("local ");
+        session.Editor!.SaveError = SaveError.Conflict;
+
+        Assert.Contains(notice, window.Render(80, 8));
+        window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt));
+        window.Handle(Key(ConsoleKey.DownArrow));
+        window.Handle(Key(ConsoleKey.Enter));
+        session.UpdateReads();
+        window.Render(40, 8);
+        window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        Assert.Contains("Alt+E  File conflict  …", window.Render(40, 8));
+        window.Render(80, 8);
+        Assert.True(window.Handle(Key(ConsoleKey.E, ConsoleModifiers.Alt)));
+        Assert.Contains(notice, window.Render(80, 8));
+        Assert.Contains("Ctrl+C Ctrl+R Ctrl+S", window.Render(40, 8));
+        Assert.Contains("Ctrl+C Ctrl+R", window.Render(32, 8));
     }
 
     private sealed class DelayedWriter : IFileWriter

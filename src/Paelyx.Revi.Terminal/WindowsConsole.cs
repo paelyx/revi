@@ -101,7 +101,7 @@ internal sealed class WindowsConsole : IDisposable
                 continue;
             var key = new ConsoleKeyInfo((char)record.Character, (ConsoleKey)record.Key,
                 (record.State & 16) != 0, (record.State & 3) != 0, (record.State & 12) != 0);
-            changed |= window.Handle(key, record.Repeat);
+            changed |= record.Repeat == 1 ? window.Handle(key) : window.HandleRepeated(key, record.Repeat);
         }
         return (changed, width, height);
     }

@@ -23,20 +23,20 @@ internal sealed partial class MainWindow
             _highSurrogate = null;
     }
 
-    public bool Handle(ConsoleKeyInfo key, int repeat = 1)
+    public bool HandleRepeated(ConsoleKeyInfo key, int repeat)
     {
         // A single console record must never dismiss two prompts or type into
         // the document that the prompt was covering.
         if (Dialog && key.Key is ConsoleKey.Enter or ConsoleKey.Escape)
-            return HandleKey(key);
+            return Handle(key);
 
         var changed = false;
         for (var i = 0; i < repeat && !session.ShouldQuit; i++)
-            changed |= HandleKey(key);
+            changed |= Handle(key);
         return changed;
     }
 
-    private bool HandleKey(ConsoleKeyInfo key)
+    public bool Handle(ConsoleKeyInfo key)
     {
         if (InputBlocked)
             return !Dialog && key is { Key: ConsoleKey.Q, Modifiers: ConsoleModifiers.Control } && session.Quit();

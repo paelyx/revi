@@ -8,6 +8,43 @@ namespace Paelyx.Revi.IntegrationTests;
 
 public sealed class ReadingSessionIntegrationTests
 {
+    [Theory]
+    [InlineData("a\rb\nc\nd", 0, "\n", "a\r\r\nb\nc\nd", 2)]
+    [InlineData("a\rb\nc\rd", 1, "\n", "a\rb\r\n\nc\rd", 2)]
+    [InlineData("a\rb\nc\nd", 0, "\r\n\n", "a\r\r\n\nb\nc\nd", 3)]
+    [InlineData("a\rb\nc\rd", 1, "\n\n", "a\rb\r\r\n\nc\rd", 3)]
+    public async Task Insert_BreakNextToLoneSeparator_SurvivesUndoRedoSaveAndReopen(
+        string original, int column, string inserted, string expected, int caretLine)
+    {
+        using var fixture = new Fixture().WithFile("a.txt", original);
+        var path = fixture.PathOf("a.txt");
+        using var session = new ReadingSession(path, new ProjectReader(), new ProjectWriter(), new(false));
+        await WaitForPendingReadsAsync(session);
+        session.OpenSelected();
+        var tab = session.Editor!;
+        var start = new TextPosition(1, column);
+        var expectedLines = expected.ReplaceLineEndings("\n").Split('\n');
+        session.MoveCaret(start, false);
+
+        Assert.True(session.Insert(inserted));
+        Assert.Equal(expectedLines, tab.Content!.Lines);
+        Assert.Equal(new TextPosition(caretLine, 0), tab.Caret);
+        Assert.True(session.Undo());
+        Assert.Equal(start, tab.Caret);
+        Assert.Equal(["a", "b", "c", "d"], tab.Content.Lines);
+        Assert.False(tab.IsModified);
+        Assert.True(session.Undo(redo: true));
+        Assert.Equal(expectedLines, tab.Content.Lines);
+        Assert.Equal(new TextPosition(caretLine, 0), tab.Caret);
+        Assert.True(session.SaveActive());
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(Encoding.UTF8.GetBytes(expected), await File.ReadAllBytesAsync(path));
+
+        using var reopened = new ReadingSession(path, new ProjectReader());
+        await WaitForPendingReadsAsync(reopened);
+        Assert.Equal(expectedLines, reopened.ActiveTab!.Content!.Lines);
+    }
+
     [Fact]
     public async Task Undo_JoiningCrAndLf_RestoresBothEndingsAndSavesOnlyTheNextEdit()
     {

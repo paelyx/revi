@@ -581,12 +581,12 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             return WithPath($"Alt+E  {SaveReason(blocked)}", failed.Path);
         if (session.ActiveTab is { SaveError: { } error } tab)
         {
-            var reason = SaveReason(error);
+            var message = SaveReason(error);
             const string actions = "Ctrl+C copy  Ctrl+R reload  Ctrl+S retry";
-            var room = _width - 2 - reason.Length - 2;
+            var room = _width - 2 - message.Length - 2;
             var hints = room >= actions.Length ? actions :
                 room >= "Ctrl+C Ctrl+R Ctrl+S".Length ? "Ctrl+C Ctrl+R Ctrl+S" : "Ctrl+C Ctrl+R";
-            return WithPath($"{reason}  {hints}", tab.Path);
+            return WithPath($"{message}  {hints}", tab.Path);
         }
         if (session.Editor?.Content?.ReadOnlyReason is { } reason)
             return reason == ReadError.AccessDenied ? "Read-only. No write access." : "Read-only. Editing requires UTF-8.";
