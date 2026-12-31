@@ -5,12 +5,16 @@ namespace Paelyx.Revi.Application;
 public sealed class DocumentSearch
 {
     internal DocumentSearch(DocumentTab owner)
+        : this(owner, owner.Selection is { } selection && selection.Start.Line == selection.End.Line ? owner.SelectedText : "")
+    {
+    }
+
+    internal DocumentSearch(DocumentTab owner, string query, int? caret = null)
     {
         Owner = owner;
         Origin = owner.CaptureView();
-        if (owner.Selection is { } selection && selection.Start.Line == selection.End.Line)
-            Query = owner.SelectedText;
-        Caret = Query.Length;
+        Query = query;
+        Caret = caret ?? query.Length;
     }
 
     internal DocumentTab Owner { get; }
@@ -18,7 +22,7 @@ public sealed class DocumentSearch
     internal SearchMatches? Matches { get; private set; }
     private long _offset;
 
-    public string Query { get; private set; } = "";
+    public string Query { get; private set; }
     public int Caret { get; internal set; }
     public long RequestId { get; private set; }
     public bool Pending { get; private set; }

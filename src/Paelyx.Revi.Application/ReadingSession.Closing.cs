@@ -115,6 +115,7 @@ public sealed partial class ReadingSession
             var dirty = request.Targets.Where(t => t.IsModified || _writes.ContainsKey(t)).ToArray();
             if (dirty.Length > 0)
             {
+                CloseSearch();
                 ClosePrompt = dirty;
                 ContentVersion++;
                 return true;
@@ -143,6 +144,7 @@ public sealed partial class ReadingSession
 
         if (conflicts is not null)
         {
+            CloseSearch();
             ClosePrompt = conflicts;
             ConfirmCloseConflict = true;
             ContentVersion++;

@@ -206,6 +206,7 @@ internal sealed partial class MainWindow
         (ConsoleKey.Enter or ConsoleKey.F3, 0) => session.MoveMatch(true),
         (ConsoleKey.Enter or ConsoleKey.F3, ConsoleModifiers.Shift) => session.MoveMatch(false),
         (ConsoleKey.Escape, 0) => session.CloseSearch(),
+        (ConsoleKey.C, ConsoleModifiers.Control) => Copy(session.Editor!, false),
         (ConsoleKey.V, ConsoleModifiers.Control) => Paste(),
         (ConsoleKey.R, ConsoleModifiers.Control) => session.RequestReload(),
         (ConsoleKey.S, ConsoleModifiers.Control) => session.SaveActive(),

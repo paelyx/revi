@@ -1,17 +1,21 @@
 namespace Paelyx.Revi.Application;
 
-// Each index tracks one kind of boundary (words or graphemes) in one immutable line.
+// Keep the previous immutable line too, so crossing back doesn't rescan its prefix.
 internal sealed class LineCheckpoints
 {
     private string? _line;
-    private readonly List<int> _starts = [];
+    private List<int> _starts = [];
+    private string? _previousLine;
+    private List<int> _previousStarts = [];
 
     public int Before(string line, int column)
     {
         if (!ReferenceEquals(line, _line))
         {
-            _line = line;
-            _starts.Clear();
+            if (!ReferenceEquals(line, _previousLine))
+                _previousStarts.Clear();
+            (_previousLine, _line) = (_line, line);
+            (_previousStarts, _starts) = (_starts, _previousStarts);
         }
         var index = _starts.BinarySearch(column);
         var before = index < 0 ? ~index : index;

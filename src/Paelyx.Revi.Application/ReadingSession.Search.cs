@@ -13,7 +13,7 @@ public sealed partial class ReadingSession
 
     public bool OpenSearch()
     {
-        if (_disposed || ShouldQuit || _close is not null || ConfirmReload || Search is not null
+        if (_disposed || ShouldQuit || ClosePrompt is not null || ConfirmReload || Search is not null
             || Editor is not { Content.Error: null } tab)
             return false;
 

@@ -8,38 +8,51 @@ namespace Paelyx.Revi.Terminal;
 internal static class TerminalText
 {
     // Both caret placement and clipping can resume at the same grapheme boundary.
-    // Only the active long line needs an index, and only up to the furthest visit.
+    // Keep both sides of a jump so Slice can also repaint the previous match.
     internal sealed class LineMap
     {
-        private readonly List<int> _columns = [0];
-        private readonly List<int> _cells = [0];
-        private string? _line;
+        private sealed class Index
+        {
+            public string? Line { get; set; }
+            public List<int> Columns { get; } = [0];
+            public List<int> Cells { get; } = [0];
+        }
+
+        private Index _current = new();
+        private Index _previous = new();
 
         public int Cell(string text, int column)
         {
-            if (!ReferenceEquals(_line, text))
-            {
-                _line = text;
-                _columns.RemoveRange(1, _columns.Count - 1);
-                _cells.RemoveRange(1, _cells.Count - 1);
-            }
             if (column < 4096)
                 return TerminalText.Cell(text, column);
-            if (_columns.Count == 1 && !text.AsSpan(0, column).ContainsAnyExceptInRange(' ', '~'))
+
+            if (!ReferenceEquals(_current.Line, text))
+            {
+                (_current, _previous) = (_previous, _current);
+                if (!ReferenceEquals(_current.Line, text))
+                {
+                    _current.Line = text;
+                    _current.Columns.RemoveRange(1, _current.Columns.Count - 1);
+                    _current.Cells.RemoveRange(1, _current.Cells.Count - 1);
+                }
+            }
+            var columns = _current.Columns;
+            var positions = _current.Cells;
+            if (columns.Count == 1 && IsAsciiPrefix(text, column))
                 return column;
 
-            var index = Floor(_columns, column);
-            var i = _columns[index];
-            var cells = _cells[index];
+            var index = Floor(columns, column);
+            var i = columns[index];
+            var cells = positions[index];
             while (i < column)
             {
                 var element = text.AsSpan(i, StringInfo.GetNextTextElementLength(text.AsSpan(i)));
                 cells += ElementWidth(element, cells);
                 i += element.Length;
-                if (i - _columns[^1] >= 256)
+                if (i - columns[^1] >= 256)
                 {
-                    _columns.Add(i);
-                    _cells.Add(cells);
+                    columns.Add(i);
+                    positions.Add(cells);
                 }
             }
             return cells;
@@ -47,10 +60,11 @@ internal static class TerminalText
 
         public (int Column, int Cell) Start(string text, int offset)
         {
-            if (!ReferenceEquals(text, _line) || _cells.Count == 1)
+            var map = ReferenceEquals(text, _current.Line) ? _current : _previous;
+            if (!ReferenceEquals(text, map.Line) || map.Cells.Count == 1)
                 return default;
-            var index = Floor(_cells, offset);
-            return (_columns[index], _cells[index]);
+            var index = Floor(map.Cells, offset);
+            return (map.Columns[index], map.Cells[index]);
         }
 
         private static int Floor(List<int> values, int target)
@@ -60,7 +74,11 @@ internal static class TerminalText
         }
     }
 
-    public static int Cell(string text, int column) => Measure(text.AsSpan(0, column), int.MaxValue, out _);
+    // A literal match can end inside a grapheme. Measure the entire last element.
+    private static bool IsAsciiPrefix(string text, int column) =>
+        !text.AsSpan(0, Math.Min(text.Length, column + 1)).ContainsAnyExceptInRange(' ', '~');
+
+    public static int Cell(string text, int column) => Measure(text, column, int.MaxValue, out _);
 
     public static int CaretWidth(string text, int column, int cell)
     {
@@ -70,19 +88,19 @@ internal static class TerminalText
 
     public static int Column(string text, int cell)
     {
-        Measure(text, cell, out var column);
+        Measure(text, text.Length, cell, out var column);
         return column;
     }
 
-    private static int Measure(ReadOnlySpan<char> text, int limit, out int column)
+    private static int Measure(string text, int end, int limit, out int column)
     {
-        if (!text.ContainsAnyExceptInRange(' ', '~'))
-            return column = Math.Min(limit, text.Length);
+        if (IsAsciiPrefix(text, end))
+            return column = Math.Min(limit, end);
         column = 0;
         var cells = 0;
-        while (column < text.Length && cells < limit)
+        while (column < end && cells < limit)
         {
-            var element = text.Slice(column, StringInfo.GetNextTextElementLength(text[column..]));
+            var element = text.AsSpan(column, StringInfo.GetNextTextElementLength(text.AsSpan(column)));
             var size = ElementWidth(element, cells);
             if (cells + size > limit)
                 break;

@@ -170,10 +170,19 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         var counter = search.Pending ? "…" : search.Failed ? "Failed" : $"{search.Number}/{search.Count}";
         const string label = " Find ";
         var width = _width - label.Length - counter.Length - 2;
-        var cell = _queryMap.Cell(search.Query, search.Caret);
-        var size = TerminalText.CaretWidth(search.Query, search.Caret, cell);
+        var query = search.Query;
+        var caret = search.Caret;
+        if (query.Length > 0 && CharUnicodeInfo.GetUnicodeCategory(query, 0) is
+            UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark or UnicodeCategory.SpacingCombiningMark)
+        {
+            query = "◌" + query;
+            if (caret > 0)
+                caret++;
+        }
+        var cell = _queryMap.Cell(query, caret);
+        var size = TerminalText.CaretWidth(query, caret, cell);
         var offset = Math.Max(0, cell + size - width);
-        var text = TerminalText.Slice(search.Query, width, offset, out _, editor: true, map: _queryMap);
+        var text = TerminalText.Slice(query, width, offset, out _, editor: true, map: _queryMap);
         var row = _height - 2;
         var color = search.Failed ? TerminalTheme.Error : TerminalTheme.Title;
         _frame.Write(0, row, _width, $"{TerminalTheme.Directory}{label}{TerminalTheme.Text}{text}{color} {counter}");

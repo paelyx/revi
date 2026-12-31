@@ -194,9 +194,13 @@ public sealed partial class ReadingSession : IDisposable
 
             if (reloading)
                 ReleaseHighlights(tab.DocumentId);
-            if (Search?.Owner == tab)
-                CancelSearch();
             tab.ApplyRead(content);
+            if (Search is { } search && search.Owner == tab)
+            {
+                // Keep input in Find, but anchor the new scan to the reloaded document.
+                Search = new(tab, search.Query, search.Caret);
+                RequestSearch(Search);
+            }
             if (reloading && ClosePrompt?.Contains(tab) == true)
             {
                 ClosePrompt = null;

@@ -56,6 +56,26 @@ public sealed class TerminalTextTests
     }
 
     [Fact]
+    public void LineMap_KeepsBothLongLinesForClippingAndIgnoresReplacedText()
+    {
+        var map = new TerminalText.LineMap();
+        var first = new string('я', 5000) + "hit";
+        var second = new string('界', 5000) + "hit";
+        Assert.Equal(5000, map.Cell(first, 5000));
+        Assert.Equal(10000, map.Cell(second, 5000));
+
+        Assert.InRange(map.Start(first, 4999).Column, 4744, 4999);
+        Assert.Equal("яhit", TerminalText.Slice(first, 4, 4999, out _, editor: true, map: map));
+        Assert.Equal(5000, map.Cell(first, 5000));
+        Assert.InRange(map.Start(second, 9998).Column, 4744, 4999);
+        Assert.Equal("界hit", TerminalText.Slice(second, 5, 9998, out _, editor: true, map: map));
+        var edited = "界" + first[1..];
+        Assert.Equal(default, map.Start(edited, 4999));
+        Assert.Equal(5001, map.Cell(edited, 5000));
+        Assert.Equal(default, map.Start(second, 9998));
+    }
+
+    [Fact]
     public void LineMap_ReusesGraphemeBoundariesAndResetsAfterAnEdit()
     {
         var map = new TerminalText.LineMap();

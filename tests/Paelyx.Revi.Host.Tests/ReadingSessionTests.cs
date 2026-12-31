@@ -3277,9 +3277,52 @@ public sealed class ReadingSessionTests
         Assert.True(late.Token.IsCancellationRequested);
         late.Source.SetResult(SearchMatches.Find(late.Snapshot, late.Query, default));
         session.UpdateReads();
-        Assert.Null(session.Search);
+        Assert.True(session.Search!.Pending);
+        Assert.Null(session.Search.Current);
+        var restarted = data.Searches[^1];
+        Assert.Equal("local", restarted.Query);
+        Assert.Equal(session.Editor!.Revision, restarted.Snapshot.Revision);
+        restarted.Source.SetResult(SearchMatches.Find(restarted.Snapshot, restarted.Query, default));
+        session.UpdateReads();
+        Assert.False(session.Search.Pending);
+        Assert.Equal(0, session.Search.Count);
         Assert.Equal(default, session.Editor!.Caret);
         Assert.Equal("external", session.Editor.Content!.Lines[0]);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Search_DeferredClosePromptCancelsTheScanAndTakesFocus(bool conflict)
+    {
+        var data = new Builder().WithFiles("a", "b", "c");
+        using var session = new ReadingSession(data.Root, data, data, new(false)) { FindAsync = data.FindAsync };
+        session.UpdateReads();
+        data.FileReads[0].Source.SetResult(new FilePreview(["text"], Version: "original"));
+        session.UpdateReads();
+        session.OpenSelected();
+        if (conflict)
+            session.Editor!.SaveError = SaveError.Conflict;
+        else
+            session.Insert("change");
+        OpenNext(data, session);
+        session.Insert("pending");
+        session.SaveActive();
+        OpenNext(data, session);
+
+        Assert.True(session.CloseOthers());
+        Assert.Null(session.ClosePrompt);
+        Assert.True(session.OpenSearch());
+        session.InsertSearchText("text");
+        var scan = Assert.Single(data.Searches);
+        data.FinishSave(0);
+        session.UpdateReads();
+
+        Assert.Equal("a", Assert.Single(session.ClosePrompt!).Name);
+        Assert.Equal(conflict, session.ConfirmCloseConflict);
+        Assert.True(scan.Token.IsCancellationRequested);
+        Assert.Null(session.Search);
+        Assert.False(session.OpenSearch());
     }
 
     [Fact]

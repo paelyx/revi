@@ -75,6 +75,9 @@ moves backward. Both directions wrap. Esc leaves the caret at the start of the c
 selecting it. An empty query or no matches shows `0/0` and restores the original position and selection.
 Editing the query leaves the document's undo history intact.
 
+Ctrl+C copies a visible document selection while Find is open. If a reload finishes while
+you type, Find keeps the query and its cursor position and searches the reloaded text.
+
 ## C# highlighting
 
 Revi highlights `.cs` files (case-insensitive) in the editor and Space preview, including read-only files.
