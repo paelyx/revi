@@ -27,6 +27,13 @@ public sealed partial class ReadingSession
         return MoveCaret(target, extend);
     }
 
+    public bool MoveWord(bool forward, bool extend)
+    {
+        if (Editor is not { Content.Lines.Count: > 0 } tab)
+            return false;
+        return MoveCaret(WordNavigation.Step(tab.Content.Lines, tab.Caret, forward), extend);
+    }
+
     public bool MoveCaret(TextPosition target, bool extend, int? preferred = null)
     {
         CancelReveal();

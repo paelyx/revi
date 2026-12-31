@@ -390,8 +390,11 @@ public sealed class MainWindowTests
         Assert.Contains("delta.cs", initialNarrow);
         Assert.Contains("…", initialNarrow);
 
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Control)));
+        Assert.Equal("delta.cs", session.Editor!.Name);
+        Assert.Equal(new TextPosition(0, 5), session.Editor.Caret);
+
         // Non-matching modifier combinations are ignored
-        Assert.False(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Control)));
         Assert.False(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Alt)));
         Assert.False(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Control | ConsoleModifiers.Alt | ConsoleModifiers.Shift)));
         Assert.False(window.Handle(Key(ConsoleKey.X, ConsoleModifiers.Control | ConsoleModifiers.Alt)));
@@ -905,6 +908,36 @@ public sealed class MainWindowTests
     private static ConsoleKeyInfo Key(ConsoleKey key, ConsoleModifiers modifiers = 0) =>
         new('\0', key, modifiers.HasFlag(ConsoleModifiers.Shift), modifiers.HasFlag(ConsoleModifiers.Alt), modifiers.HasFlag(ConsoleModifiers.Control));
 
+
+    [Fact]
+    public void Handle_WordShortcutsOnlyMoveInTheEditorAndScrollWithTheActiveEnd()
+    {
+        var word = new string('w', 60);
+        using var session = Prepare(new Builder().WithFile("a.txt", word + " last"));
+        var window = new MainWindow(session);
+        const ConsoleModifiers select = ConsoleModifiers.Control | ConsoleModifiers.Shift;
+
+        Assert.False(window.Handle(Key(ConsoleKey.RightArrow, ConsoleModifiers.Control)));
+        window.Handle(Key(ConsoleKey.Spacebar));
+        Assert.NotNull(session.Preview);
+        Assert.False(window.Handle(Key(ConsoleKey.RightArrow, select)));
+        window.Handle(Key(ConsoleKey.Escape));
+        window.Render(40, 6);
+
+        Assert.True(window.Handle(Key(ConsoleKey.RightArrow, select)));
+        Assert.Equal(word, session.Editor!.SelectedText);
+        Assert.Contains(TerminalTheme.Selection, window.Render(40, 6));
+        Assert.True(session.FirstColumn > 0);
+        Assert.True(window.Handle(Key(ConsoleKey.LeftArrow, select)));
+        Assert.Null(session.Editor.Selection);
+        window.Render(40, 6);
+        Assert.Equal(0, session.FirstColumn);
+
+        window.Handle(Key(ConsoleKey.End));
+        Assert.True(window.Handle(Key(ConsoleKey.LeftArrow, ConsoleModifiers.Control)));
+        Assert.Equal(new TextPosition(0, word.Length + 1), session.Editor.Caret);
+        Assert.Null(session.Editor.Selection);
+    }
 
     [Fact]
     public void Handle_MultilinePasteReplacesReverseSelectionAsOneEditAndRestoresGraphemes()

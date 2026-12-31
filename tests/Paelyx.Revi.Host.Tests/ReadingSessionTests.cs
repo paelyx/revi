@@ -1870,6 +1870,95 @@ public sealed class ReadingSessionTests
         Assert.Equal(name, session.Selected?.Name);
     }
 
+    [Theory]
+    [InlineData("user_id2", 4)]
+    [InlineData("camelCase", 5)]
+    [InlineData("слово", 2)]
+    [InlineData("e\u0301cole", 2)]
+    [InlineData("𐐀x", 2)]
+    public void MoveWord_FromInsideIdentifier_StopsAtEitherEdge(string word, int offset)
+    {
+        using var session = PrepareEditor(new Builder().WithFiles("A"));
+        session.Insert("." + word + "!");
+        var inside = new TextPosition(0, 1 + offset);
+        session.MoveCaret(inside, false);
+        Assert.True(session.MoveWord(true, false));
+        Assert.Equal(new TextPosition(0, 1 + word.Length), session.Editor!.Caret);
+        session.MoveCaret(inside, false);
+        Assert.True(session.MoveWord(false, false));
+        Assert.Equal(new TextPosition(0, 1), session.Editor.Caret);
+    }
+
+    [Fact]
+    public void MoveWord_ReversingSelection_KeepsAnchorUntilCaretReturns()
+    {
+        var data = new Builder().WithFiles("A");
+        using var session = PrepareEditor(data, lines: ["один два"]);
+        var tab = session.Editor!;
+        Assert.False(session.MoveWord(false, true));
+        Assert.True(session.MoveWord(true, true));
+        Assert.Equal("один", tab.SelectedText);
+        Assert.True(session.MoveWord(true, true));
+        Assert.Equal("один два", tab.SelectedText);
+        Assert.False(session.MoveWord(true, true));
+        Assert.True(session.MoveWord(false, true));
+        Assert.Equal(new TextSelection(new(0, 0), new(0, 5)), tab.Selection);
+        Assert.True(session.MoveWord(false, true));
+        Assert.Null(tab.Selection);
+        Assert.Equal(new TextPosition(0, 0), tab.Caret);
+        Assert.False(tab.IsModified);
+        Assert.False(session.Undo());
+        Assert.Equal(Timeout.Infinite, session.NextSaveDelay);
+        Assert.Empty(data.Writes);
+    }
+
+    [Fact]
+    public void MoveWord_SkipsWhitespaceAcrossLinesAndStopsAtPunctuationAndWholeEmoji()
+    {
+        const string prefix = "  \t👩🏽‍💻.";
+        const string line = prefix + "e\u0301";
+        using var session = PrepareEditor(new Builder().WithFiles("A"), lines: ["a \t", "", line, ""]);
+        var tab = session.Editor!;
+        session.MoveWord(true, false);
+        Assert.Equal(new TextPosition(0, 1), tab.Caret);
+        session.MoveWord(true, true);
+        Assert.Equal(" \t\n\n  \t👩🏽‍💻", tab.SelectedText);
+        session.MoveWord(true, false);
+        Assert.Equal(new TextPosition(2, prefix.Length), tab.Caret);
+        Assert.Null(tab.Selection);
+        session.MoveWord(true, false);
+        Assert.Equal(new TextPosition(2, line.Length), tab.Caret);
+        session.MoveWord(true, false);
+        Assert.Equal(new TextPosition(3, 0), tab.Caret);
+        Assert.False(session.MoveWord(true, false));
+        session.MoveWord(false, false);
+        session.MoveWord(false, true);
+        Assert.Equal(".", tab.SelectedText);
+        session.MoveWord(false, true);
+        Assert.Equal("👩🏽‍💻.", tab.SelectedText);
+        session.MoveWord(false, false);
+        Assert.Equal(new TextPosition(0, 0), tab.Caret);
+    }
+
+    [Fact]
+    public void MoveWord_PreservesPendingSaveAndRedoHistory()
+    {
+        var data = new Builder().WithFiles("A");
+        using var session = PrepareEditor(data, lines: ["one"]);
+        session.MoveWord(true, false);
+        session.Insert(" two");
+        data.Advance(700);
+        session.MoveWord(false, true);
+        Assert.Equal("two", session.Editor!.SelectedText);
+        Assert.Equal(300, session.NextSaveDelay);
+        Assert.True(session.Undo());
+        Assert.True(session.MoveWord(false, true));
+        Assert.Equal("one", session.Editor.SelectedText);
+        Assert.True(session.Undo(redo: true));
+        Assert.Equal(["one two"], session.Editor.Content!.Lines);
+        Assert.Empty(data.Writes);
+    }
+
     [Fact]
     public void AutoSave_DebouncesBurstCoalescesTriggersAndSkipsCleanOrUndoneChanges()
     {
@@ -2216,11 +2305,11 @@ public sealed class ReadingSessionTests
         session.UpdateReads();
     }
 
-    private static ReadingSession PrepareEditor(Builder data, bool auto = true)
+    private static ReadingSession PrepareEditor(Builder data, bool auto = true, string[]? lines = null)
     {
         var session = new ReadingSession(data.Root, data, data, new(auto), data);
         session.UpdateReads();
-        data.FileReads[0].Source.SetResult(new FilePreview([""], Version: "original"));
+        data.FileReads[0].Source.SetResult(new FilePreview(lines ?? [""], Version: "original"));
         session.UpdateReads();
         session.OpenSelected();
         return session;

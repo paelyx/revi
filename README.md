@@ -28,6 +28,8 @@ Pass a subdirectory or a file to open it directly.
 | Ctrl+↑ / Ctrl+↓ | Jump between expanded directories in the tree, stepping onto the adjacent collapsed folder at the edge |
 | → | Expand a directory, or move to its first child; move the caret right in the document |
 | ← | Collapse an expanded directory, or move to its parent; move the caret left in the document |
+| Ctrl+← / Ctrl+→ | Move to the start of the word on the left or the end of the word on the right, skipping whitespace and line breaks |
+| Ctrl+Shift+← / Ctrl+Shift+→ | Extend or shrink the selection by word from its original anchor |
 | Space | Show a single temporary preview for the selected file while staying in the tree |
 | Enter | Toggle expand or collapse on a directory; on a file, dismiss any preview, open or activate its tab and focus the document |
 | Ctrl+Alt+← / Ctrl+Alt+→ | Switch to the previous or next open tab |
@@ -48,6 +50,9 @@ Pass a subdirectory or a file to open it directly.
 
 Opening a file from a preview reuses its snapshot. Space on an open file shows the current text,
 including local edits. Esc returns to the editor with its own selection, scroll position and history.
+
+Word movement keeps letters, digits and underscores together, including `user_id2` and `camelCase`.
+Each punctuation mark or emoji is a separate step. Combining marks stay with their base character.
 
 ## Saving
 

@@ -95,6 +95,10 @@ internal sealed partial class MainWindow
         if (session.Editor is not { Content: { Error: null, Lines.Count: > 0 } content } tab)
             return false;
 
+        if (key.Key is ConsoleKey.LeftArrow or ConsoleKey.RightArrow
+            && key.Modifiers is ConsoleModifiers.Control or (ConsoleModifiers.Control | ConsoleModifiers.Shift))
+            return session.MoveWord(key.Key == ConsoleKey.RightArrow, extend: key.Modifiers != ConsoleModifiers.Control);
+
         if (key.Modifiers == ConsoleModifiers.Control)
         {
             return key.Key switch
