@@ -1,3 +1,4 @@
+using Paelyx.Revi.Application;
 using Paelyx.Revi.Terminal;
 using Xunit;
 
@@ -5,6 +6,32 @@ namespace Paelyx.Revi.Host.Tests;
 
 public sealed class TerminalTextTests
 {
+    [Theory]
+    [InlineData(0, 9, true)]
+    [InlineData(3, 10, true)]
+    [InlineData(5, 6, false)]
+    [InlineData(6, 8, true)]
+    [InlineData(8, 8, false)]
+    public void Slice_ClipsByCellsInsideStyledGraphemesAndRestoresBothColors(int offset, int width, bool editor)
+    {
+        const string text = "Я\t界👩‍💻e\u0301 word";
+        var expected = TerminalText.Slice(text, width, offset, out var clipped, editor: editor);
+        var result = TerminalText.Slice(text, width, offset, out var actual, 1, text.Length, editor,
+            spans: [new(0, text.Length, HighlightKind.Comment)], baseColor: TerminalTheme.Code);
+
+        Assert.Equal(clipped, actual);
+        Assert.StartsWith(TerminalTheme.Foreground(HighlightKind.Comment), result);
+        Assert.EndsWith(TerminalTheme.Code + TerminalTheme.Background + (expected.EndsWith('…') ? "…" : ""), result);
+        Assert.Equal(expected, System.Text.RegularExpressions.Regex.Replace(result, @"\x1b\[[\d;]*m", ""));
+    }
+
+    [Fact]
+    public void Slice_ResetsBeforeEllipsisWhenLastVisibleCharacterWouldChangeColor()
+    {
+        var result = TerminalText.Slice("12345", 4, 0, out _, spans: [new(0, 3, HighlightKind.Number), new(3, 5, HighlightKind.Keyword)]);
+        Assert.Equal(TerminalTheme.Foreground(HighlightKind.Number) + "123" + TerminalTheme.Text + "…", result);
+    }
+
     [Fact]
     public void LineMap_ReusesGraphemeBoundariesAndResetsAfterAnEdit()
     {

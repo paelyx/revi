@@ -58,6 +58,7 @@ public sealed partial class ReadingSession
         if (tab.Revision == revision)
             return true;
 
+        RecordChange(tab);
         if (tab.PendingReadId is not null)
             CancelTabRead(tab);
         if (_close is { AwaitingDecision: false } close && close.Targets.Contains(tab) && !Settings.AutoSave)

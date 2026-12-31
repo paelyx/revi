@@ -20,10 +20,11 @@ public sealed partial class ReadingSession : IDisposable
     private bool _disposed;
 
     public ReadingSession(string startPath, IProjectReader reader, IFileWriter? writer = null,
-        EditorSettings? settings = null, TimeProvider? clock = null)
+        EditorSettings? settings = null, TimeProvider? clock = null, ISyntaxHighlighter? highlighter = null)
     {
         ArgumentNullException.ThrowIfNull(reader);
         _reader = reader;
+        _highlighter = highlighter;
         _writer = writer;
         Settings = settings ?? new EditorSettings();
         _clock = clock ?? TimeProvider.System;
@@ -44,9 +45,34 @@ public sealed partial class ReadingSession : IDisposable
     public TreeNode? SelectedNode => SelectedIndex < 0 ? null : _treeRows[SelectedIndex];
     public ProjectEntry? Selected => SelectedNode?.Entry;
     public IReadOnlyList<DocumentTab> Tabs => _tabs;
-    public DocumentTab? ActiveTab { get; private set; }
-    public DocumentPreview? Preview { get; private set; }
-    public FilePreview? DisplayedContent => Preview is not null ? Preview.Content : ActiveTab?.Content;
+    public DocumentTab? ActiveTab
+    {
+        get;
+        private set
+        {
+            if (field != value)
+                CancelHighlight();
+            field = value;
+        }
+    }
+
+    public DocumentPreview? Preview
+    {
+        get;
+        private set
+        {
+            if (field != value)
+            {
+                CancelHighlight();
+                if (field is { SourceTab: null, Snapshot: { } previous } && ActiveTab?.DocumentId != previous.DocumentId)
+                    ReleaseHighlights(previous.DocumentId);
+            }
+            field = value;
+        }
+    }
+
+    private DocumentSnapshot? DisplayedSnapshot => Preview is not null ? Preview.Snapshot : ActiveTab?.Snapshot;
+    public FilePreview? DisplayedContent => DisplayedSnapshot?.Content;
     public int FirstLine => Preview?.FirstLine ?? ActiveTab?.FirstLine ?? 0;
     public int FirstColumn => Preview is null ? ActiveTab?.FirstColumn ?? 0 : 0;
     public long TreeVersion { get; private set; }
@@ -162,6 +188,8 @@ public sealed partial class ReadingSession : IDisposable
                 continue;
             }
 
+            if (reloading)
+                ReleaseHighlights(tab.DocumentId);
             tab.ApplyRead(content);
             if (reloading && ClosePrompt?.Contains(tab) == true)
             {
@@ -170,9 +198,9 @@ public sealed partial class ReadingSession : IDisposable
             }
             if (CloseBlockedBy == tab)
                 CloseBlockedBy = null;
-            var updatedPreview = Preview is { } preview && (preview.SourceTab == tab || reloading && preview.Path == tab.Path);
-            if (updatedPreview)
-                Preview!.ApplyRead(content);
+            var updatedPreview = Preview?.SourceTab == tab;
+            if (updatedPreview || (Preview is null && ActiveTab == tab))
+                CancelHighlight();
 
             if (ActiveTab == tab || updatedPreview || reloading)
                 ContentVersion++;
@@ -245,7 +273,7 @@ public sealed partial class ReadingSession : IDisposable
             changed = true;
         }
 
-        return changed;
+        return UpdateHighlight() || changed;
     }
 
     public bool RevealActiveFile()
@@ -743,14 +771,12 @@ public sealed partial class ReadingSession : IDisposable
         var existingTab = FindTab(node.Entry.Path);
         if (existingTab is not null)
         {
-            Preview = existingTab.Content is not null
-                ? new DocumentPreview(node.Entry.Path, node.RelativePath, existingTab.Content, sourceTab: null, BumpContentVersion)
-                : new DocumentPreview(node.Entry.Path, node.RelativePath, content: null, sourceTab: existingTab, BumpContentVersion);
+            Preview = new DocumentPreview(node.Entry.Path, node.RelativePath, existingTab, BumpContentVersion);
         }
         else
         {
             var id = ++_nextRequestId;
-            var preview = new DocumentPreview(node.Entry.Path, node.RelativePath, content: null, sourceTab: null, BumpContentVersion);
+            var preview = new DocumentPreview(node.Entry.Path, node.RelativePath, sourceTab: null, BumpContentVersion);
             preview.MarkLoading(id);
             var cts = new CancellationTokenSource();
             var task = _reader.ReadFileAsync(node.Entry.Path, cts.Token);
@@ -777,9 +803,9 @@ public sealed partial class ReadingSession : IDisposable
             return false;
         if (ActiveTab?.Path != node.Entry.Path)
             Flush(ActiveTab);
-        var previousPreview = Preview;
+        // Transfer ownership of a ready preview before releasing its cache.
+        OpenTabForNode(node, Preview);
         ClearPreview();
-        OpenTabForNode(node, previousPreview);
         Focus = SessionFocus.Document;
         TreeVersion++;
         ContentVersion++;
@@ -833,6 +859,14 @@ public sealed partial class ReadingSession : IDisposable
             return;
 
         _disposed = true;
+        CancelHighlight();
+        _highlight?.Window.Dispose();
+        _highlight?.Cancellation.Dispose();
+        _highlight = null;
+        if (Preview is { SourceTab: null, Snapshot: { } preview })
+            ReleaseHighlights(preview.DocumentId);
+        foreach (var tab in _tabs)
+            ReleaseHighlights(tab.DocumentId);
         CancelReveal();
         if (_rootRead is not null)
         {
@@ -871,10 +905,10 @@ public sealed partial class ReadingSession : IDisposable
         _tabs.Add(tab);
         ActiveTab = tab;
 
-        if (reusePreview is { Content: { Error: null } ready }
+        if (reusePreview?.Snapshot is { Content.Error: null } ready
             && string.Equals(reusePreview.Path, node.Entry.Path, StringComparison.Ordinal))
         {
-            tab.ApplyRead(ready);
+            tab.ApplyRead(ready.Content, ready.DocumentId);
             return;
         }
 
@@ -1050,6 +1084,7 @@ public sealed partial class ReadingSession : IDisposable
             + (refresh is not null ? 1 : 0)
             + (_rootRead is not null ? 1 : 0)
             + (_previewRead is not null ? 1 : 0)
+            + (_highlight is null ? 0 : 1)
             + _tabReads.Count
             + _directoryReads.Count + _writes.Count;
 
@@ -1058,6 +1093,8 @@ public sealed partial class ReadingSession : IDisposable
 
         if (count == 1)
         {
+            if (_highlight is not null)
+                return _highlight.Task;
             if (_writes.Count > 0)
                 return _writes.Values.First().Task;
             if (check is not null)
@@ -1075,6 +1112,8 @@ public sealed partial class ReadingSession : IDisposable
 
         var tasks = new Task[count];
         var index = 0;
+        if (_highlight is not null)
+            tasks[index++] = _highlight.Task;
         if (check is not null)
             tasks[index++] = check.Task;
         if (refresh is not null)

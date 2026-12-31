@@ -2,6 +2,7 @@ using System.Collections;
 using System.Text;
 using System.Text.RegularExpressions;
 using Paelyx.Revi.Application;
+using Paelyx.Revi.Highlighting;
 using Paelyx.Revi.Terminal;
 using Xunit;
 
@@ -1459,6 +1460,130 @@ public sealed class MainWindowTests
         }
 
         public string? Paste() => Text;
+    }
+
+    [Fact]
+    public async Task Render_TypingInLocalNameAndNumberKeepsOtherRowsAndColorsInTheFirstFrame()
+    {
+        var data = new Builder().WithFile("A.cs", "int item0000 = 5;", "int var = 1;", "return 2;");
+        using var session = new ReadingSession(".", data, settings: new(false), highlighter: new CSharpHighlighter());
+        session.UpdateReads();
+        session.OpenSelected();
+        var window = new MainWindow(session);
+        window.Render(100, 8);
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        var frame = window.Render(100, 8, changed: session.UpdateReads());
+        Assert.Contains(TerminalTheme.Code + " var = ", frame);
+
+        foreach (var (column, input, name, number) in new[] { (8, "x", "itemx0000", "5"), (17, "2", "itemx0000", "52") })
+        {
+            session.MoveCaret(new(0, column), false);
+            Assert.True(session.Insert(input));
+            var edit = window.Render(100, 8);
+            Assert.Contains(TerminalTheme.Foreground(HighlightKind.Keyword) + "int" + TerminalTheme.Code + $" {name} = "
+                + TerminalTheme.Foreground(HighlightKind.Number) + number, edit);
+            Assert.DoesNotContain("var", edit);
+            Assert.DoesNotContain("return", edit);
+            Assert.Null(session.PendingRead);
+            Assert.Empty(window.Render(100, 8));
+        }
+
+        Assert.True(session.Undo());
+        Assert.Contains(TerminalTheme.Foreground(HighlightKind.Number) + "5" + TerminalTheme.Code + ";", window.Render(100, 8));
+        Assert.Null(session.PendingRead);
+        Assert.True(session.Undo(redo: true));
+        Assert.Contains(TerminalTheme.Foreground(HighlightKind.Number) + "52", window.Render(100, 8));
+        Assert.Null(session.PendingRead);
+
+        session.MoveCaret(new(0, 0), false);
+        session.Insert("/*");
+        Assert.Contains(TerminalTheme.Code + "return 2;", window.Render(100, 8));
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        var reparsed = window.Render(100, 8, changed: session.UpdateReads());
+        var comment = TerminalTheme.Foreground(HighlightKind.Comment);
+        Assert.Contains(comment + "/*int itemx0000 = 52;", reparsed);
+        Assert.Contains(comment + "return 2;", reparsed);
+    }
+
+    [Fact]
+    public async Task Render_RecolorsUnchangedRowsAfterMultilineEditWithoutFurtherInput()
+    {
+        var data = new Builder().WithFile("A.cs", "//", "return 0;", "*/");
+        using var session = new ReadingSession(".", data, settings: new(false), highlighter: new CSharpHighlighter());
+        session.UpdateReads();
+        session.OpenSelected();
+        var window = new MainWindow(session);
+        var plain = window.Render(80, 10);
+        Assert.Contains(TerminalTheme.Code + "return 0;", plain);
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        var colored = window.Render(80, 10, changed: session.UpdateReads());
+        Assert.Contains("\e[38;2;207;142;109mreturn" + TerminalTheme.Code + " \e[38;2;42;172;184m0", colored);
+        Assert.EndsWith("\e[2;24H\e[?25h\e[?2026l", colored);
+        Assert.Empty(window.Render(80, 10));
+
+        session.MoveCaret(new(0, 2), true);
+        session.Insert("/*");
+        Assert.Contains(TerminalTheme.Code + "return 0;", window.Render(80, 10));
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains("\e[38;2;122;126;133mreturn 0;" + TerminalTheme.Code, window.Render(80, 10, changed: session.UpdateReads()));
+        Assert.Empty(window.Render(80, 10));
+    }
+
+    [Fact]
+    public async Task Render_RiderColorsStayInCodeAcrossSelectionResizeAndPreview()
+    {
+        var data = new Builder().WithFile("A.cs", "static int RunInteractive()", "{", "Console.Error.WriteLine(\"error\");",
+            "return 0;", "}").WithFile("B.txt", "return 0;");
+        using var session = new ReadingSession(".", data, highlighter: new CSharpHighlighter());
+        session.UpdateReads();
+        session.OpenSelected();
+        var window = new MainWindow(session);
+        window.Render(100, 8);
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        var frame = window.Render(100, 8, changed: session.UpdateReads());
+        const string method = "\e[38;2;87;170;247m";
+        const string code = "\e[38;2;188;190;196m";
+        const string call = code + "Console.Error." + method + "WriteLine" + code + "(\e[38;2;106;171;115m\"error\"" + code + ");";
+        Assert.Contains(call, frame);
+        Assert.Contains(method + "RunInteractive" + code + "()", frame);
+        session.MoveCaret(new(2, 14), false);
+        session.MoveCaret(new(2, 23), true);
+        Assert.Contains(method + TerminalTheme.Selection + "WriteLine" + code + TerminalTheme.Background, window.Render(100, 8));
+        session.MoveHorizontal(true, false);
+        Assert.Contains(call, window.Render(100, 8));
+        session.FocusTree();
+        session.PreviewSelected();
+        Assert.Contains(call, window.Render(96, 10));
+        Assert.Null(session.PendingRead);
+        session.MoveSelection(1);
+        session.OpenSelected();
+        session.UpdateReads();
+        var text = window.Render(96, 10);
+        Assert.Contains(TerminalTheme.Text + "return 0;", text);
+        Assert.DoesNotContain(code, text);
+        Assert.Null(session.PendingRead);
+    }
+
+    [Fact]
+    public void Render_DenseRowsCanKeepAnIdenticalSuffixOnlyWithMatchingStylesAndCellPositions()
+    {
+        var frame = new AnsiFrame();
+        var tail = string.Concat(Enumerable.Repeat(TerminalTheme.Foreground(HighlightKind.Number) + "0" + TerminalTheme.Code + "+", 20));
+        string Row(string prefix)
+        {
+            frame.Write(1, 1, 80, prefix + tail, code: true);
+            return frame.Flush();
+        }
+
+        Assert.Contains(tail, Row(TerminalTheme.Code + "ABC"));
+        var changed = Row(TerminalTheme.Code + "DEF");
+        Assert.Contains("DEF", changed);
+        Assert.DoesNotContain(tail, changed);
+        Assert.Empty(Row(TerminalTheme.Code + "DEF"));
+        Assert.Contains(tail, Row(TerminalTheme.Foreground(HighlightKind.Keyword) + "DEF"));
+        Assert.Contains(tail, Row(TerminalTheme.Foreground(HighlightKind.Keyword) + "界EF"));
+        Assert.Contains(tail, Row(TerminalTheme.Foreground(HighlightKind.Keyword) + "foo"));
+        Assert.Contains(tail, Row(TerminalTheme.Foreground(HighlightKind.Keyword) + "fo"));
     }
 
     private static ReadingSession Prepare(Builder data)

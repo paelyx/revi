@@ -149,6 +149,8 @@ public sealed partial class ReadingSession
 
         _close = null;
         ShouldQuit = request.Quit;
+        if (ShouldQuit)
+            CancelHighlight();
         foreach (var tab in request.Targets)
         {
             if (Preview?.Path == tab.Path)
@@ -158,6 +160,7 @@ public sealed partial class ReadingSession
             _tabs.RemoveAt(index);
             if (ActiveTab == tab)
                 ActiveTab = _tabs.Count == 0 ? null : _tabs[Math.Min(index, _tabs.Count - 1)];
+            ReleaseHighlights(tab.DocumentId);
         }
         if (ActiveTab is null)
         {

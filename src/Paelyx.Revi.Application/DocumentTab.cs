@@ -20,6 +20,8 @@ public sealed partial class DocumentTab
     public string Path { get; }
     public string RelativePath { get; }
     public FilePreview? Content { get; private set; }
+    internal Guid DocumentId { get; private set; } = Guid.NewGuid();
+    internal DocumentSnapshot? Snapshot => Content is null ? null : new(DocumentId, Revision, Content);
     public TextPosition Caret { get; internal set; }
     public TextSelection? Selection { get; internal set; }
     public int FirstLine { get; private set; }
@@ -42,12 +44,15 @@ public sealed partial class DocumentTab
 
     internal void MarkLoading(long requestId) => PendingReadId = requestId;
 
-    internal void ApplyRead(FilePreview content)
+    internal void ApplyRead(FilePreview content, Guid? documentId = null)
     {
+        if (documentId is { } id)
+            DocumentId = id;
         Content = content;
         DiskVersion = content.Version;
         Revision = SavedRevision = ++_nextRevision;
         _undo = _redo = null;
+        LastChange = default;
         _graphemes = null;
         EditTooLarge = false;
         Caret = default;

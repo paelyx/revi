@@ -58,6 +58,18 @@ Each punctuation mark or emoji is a separate step. Combining marks stay with the
 The editor needs at least 32 columns and 4 rows. Dialogs need 6 rows. When the window is too small,
 Revi blocks editing and confirmation until you enlarge it. Ctrl+Q still exits a clean session.
 
+## C# highlighting
+
+Revi highlights `.cs` files (case-insensitive) in the editor and Space preview, including read-only files.
+The preview of an open tab uses its current text, even during a save or after a save error.
+You can read and edit immediately. Text appears in the base color while highlighting runs in the background
+and stays readable if parsing fails.
+
+The JetBrains Dark palette distinguishes keywords, directives, strings, characters, numbers and comments.
+Method and local function declarations and calls appear in blue. Property and field declarations appear in purple.
+Ambiguous references keep the base color. Revi uses the Roslyn C# syntax parser without loading projects
+or resolving symbols. Other file types keep their usual colors.
+
 ## Saving
 
 Revi edits completely loaded UTF-8 files up to 2 MiB, with or without a BOM.

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Paelyx.Revi.Application;
 using Wcwidth;
 
 namespace Paelyx.Revi.Terminal;
@@ -106,7 +107,8 @@ internal static class TerminalText
     }
 
     public static string Slice(string text, int width, int offset, out bool clipped,
-        int selectFrom = -1, int selectTo = -1, bool editor = false, LineMap? map = null)
+        int selectFrom = -1, int selectTo = -1, bool editor = false, LineMap? map = null,
+        ReadOnlySpan<HighlightSpan> spans = default, string baseColor = TerminalTheme.Text)
     {
         clipped = false;
         if (width <= 0)
@@ -114,7 +116,8 @@ internal static class TerminalText
 
         // Include one more character to catch a combining mark at the right edge.
         var prefix = (int)Math.Min(text.Length, (long)offset + width + 1);
-        if (selectFrom < 0 && !text.AsSpan(0, prefix).ContainsAnyExceptInRange(' ', '~'))
+        var ascii = !text.AsSpan(0, prefix).ContainsAnyExceptInRange(' ', '~');
+        if (selectFrom < 0 && spans.IsEmpty && ascii)
         {
             if (offset >= text.Length)
                 return "";
@@ -124,15 +127,33 @@ internal static class TerminalText
 
         var result = new StringBuilder(Math.Min(width, text.Length));
         var (start, columns) = map?.Start(text, offset) ?? default;
-        if (selectFrom >= 0 && offset > 0 && !text.AsSpan(0, prefix).ContainsAnyExceptInRange(' ', '~'))
+        if (offset > 0 && ascii)
             start = columns = Math.Min(offset, text.Length);
         var last = 0;
         var highlighted = false;
+        var foreground = baseColor;
+        var lastForeground = foreground;
+        var lastSelected = false;
+        var ellipsis = false;
+        if (start > 0 && !spans.IsEmpty)
+        {
+            var low = 0;
+            var high = spans.Length;
+            while (low < high)
+            {
+                var mid = (low + high) / 2;
+                if (spans[mid].End > start)
+                    high = mid;
+                else
+                    low = mid + 1;
+            }
+            spans = spans[low..];
+        }
         var remaining = text.AsSpan(start);
         while (!remaining.IsEmpty)
         {
             var index = text.Length - remaining.Length;
-            var length = StringInfo.GetNextTextElementLength(remaining);
+            var length = ascii ? 1 : StringInfo.GetNextTextElementLength(remaining);
             var element = remaining[..length];
             remaining = remaining[length..];
             if (element[0] == '\t')
@@ -152,17 +173,32 @@ internal static class TerminalText
                 if (editor)
                     break;
                 if (columns - size - offset == width)
+                {
                     result.Length = last;
-                return result.Append('…').ToString();
+                    foreground = lastForeground;
+                    highlighted = lastSelected;
+                }
+                ellipsis = true;
+                break;
             }
 
             last = result.Length;
+            lastForeground = foreground;
+            lastSelected = highlighted;
+            while (!spans.IsEmpty && index >= spans[0].End)
+                spans = spans[1..];
+            var color = !spans.IsEmpty && index >= spans[0].Start ? TerminalTheme.Foreground(spans[0].Kind) : baseColor;
+            if (foreground != color)
+                result.Append(color);
+            foreground = color;
             var selected = index >= selectFrom && index < selectTo;
             if (selected != highlighted)
                 result.Append(selected ? TerminalTheme.Selection : TerminalTheme.Background);
             highlighted = selected;
             result.Append(element);
         }
+        if (foreground != baseColor)
+            result.Append(baseColor);
         if (!clipped && selectTo > text.Length && columns - offset < width && columns >= offset)
         {
             result.Append(TerminalTheme.Selection).Append(' ');
@@ -170,6 +206,6 @@ internal static class TerminalText
         }
         if (highlighted)
             result.Append(TerminalTheme.Background);
-        return result.ToString();
+        return ellipsis ? result.Append('…').ToString() : result.ToString();
     }
 }
