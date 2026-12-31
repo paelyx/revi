@@ -40,17 +40,6 @@ public sealed partial class DocumentTab
         return true;
     }
 
-    public bool ScrollHorizontally(int columns)
-    {
-        var next = Math.Max(0, FirstColumn + columns);
-        if (next == FirstColumn)
-            return false;
-
-        FirstColumn = next;
-        _onViewChanged();
-        return true;
-    }
-
     internal void MarkLoading(long requestId) => PendingReadId = requestId;
 
     internal void ApplyRead(FilePreview content)

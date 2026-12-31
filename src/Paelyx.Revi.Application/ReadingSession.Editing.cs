@@ -5,6 +5,7 @@ public sealed partial class ReadingSession
     private readonly Dictionary<DocumentTab, Write> _writes = [];
     private readonly IFileWriter? _writer;
     private readonly TimeProvider _clock;
+    private readonly WordNavigation _words = new();
     private Reload? _reload;
 
     private sealed record Snapshot(FilePreview Content, long Revision);
@@ -31,7 +32,7 @@ public sealed partial class ReadingSession
     {
         if (Editor is not { Content.Lines.Count: > 0 } tab)
             return false;
-        return MoveCaret(WordNavigation.Step(tab.Content.Lines, tab.Caret, forward), extend);
+        return MoveCaret(_words.Step(tab.Content.Lines, tab.Caret, forward), extend);
     }
 
     public bool MoveCaret(TextPosition target, bool extend, int? preferred = null)
@@ -147,14 +148,16 @@ public sealed partial class ReadingSession
             {
                 tab.SaveError = result?.Error ?? SaveError.WriteFailed;
                 tab.SaveDue = null;
-                if (_close?.Targets.Contains(tab) == true)
-                    CancelClose();
+                if (tab.IsModified && _close?.Targets.Contains(tab) == true)
+                    BlockClose(tab);
                 continue;
             }
 
             tab.SavedRevision = write.Snapshot.Revision;
             tab.DiskVersion = version;
             tab.SaveError = null;
+            if (CloseBlockedBy == tab)
+                CloseBlockedBy = null;
             if (Settings.AutoSave)
             {
                 if (!tab.IsModified)
@@ -180,6 +183,8 @@ public sealed partial class ReadingSession
                 if (content is { CanEdit: true })
                 {
                     tab.ApplyRead(content);
+                    if (CloseBlockedBy == tab)
+                        CloseBlockedBy = null;
                     if (Preview?.Path == tab.Path)
                         Preview.ApplyRead(content);
                 }

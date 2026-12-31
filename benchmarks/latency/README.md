@@ -24,18 +24,21 @@ $baseline
 
 After editing, run both builds in the same series. Keep the saved executable as the comparison point for the task. Yazi gives independent context. Include the stress series for preview changes and the Unicode series for text rendering and scrolling.
 
-For a baseline saved from current Revi (manual Space/Enter preview mode), pass `--baseline-manual`:
+For a baseline saved from current Revi, pass `--baseline-editor`. This selects manual Space/Enter
+preview and the same 30 Unicode editor actions for both builds.
 
 ```powershell
 dotnet build Paelyx.Revi.slnx -c Release
 if ($LASTEXITCODE) { throw 'Candidate build failed' }
 $before = Join-Path $baseline 'Paelyx.Revi.Host.exe'
-python benchmarks/latency/measure.py --baseline $before --baseline-manual
-python benchmarks/latency/measure.py --baseline $before --baseline-manual --stress
-python benchmarks/latency/measure.py --baseline $before --baseline-manual --unicode
+python benchmarks/latency/measure.py --baseline $before --baseline-editor
+python benchmarks/latency/measure.py --baseline $before --baseline-editor --stress
+python benchmarks/latency/measure.py --baseline $before --baseline-editor --unicode
 ```
 
-For an older pre-Mode-A baseline that automatically updates the preview on arrow keys, omit `--baseline-manual`:
+For a read-only viewer with manual preview, replace `--baseline-editor` with `--baseline-manual`.
+The viewer receives 20 Unicode actions, including horizontal panning. For a pre-Mode-A viewer
+that automatically updates the preview on arrow keys, omit both flags.
 
 ```powershell
 python benchmarks/latency/measure.py --baseline $before
@@ -65,7 +68,7 @@ After startup, the feeder sends 24 Down presses 163 ms apart, one more at 4.2 s,
 
 `first`, `single`, `repeat` and `up` measure the selection highlight.
 
-- In the current manual mode (`--baseline-manual` and candidate runs), moving in the tree keeps the last requested preview intact. `space_preview` and `final_preview` measure the response from `Space` (`final_preview` is file 146), and `enter_open` in `--unicode` measures opening file 086 from `Enter`. In `--stress`, the report checks that the selection moved to files 147 and 148 before each `Space` while the previous preview stayed unchanged.
+- In manual mode (`--baseline-editor`, `--baseline-manual` and candidate runs), moving in the tree keeps the last requested preview intact. `space_preview` and `final_preview` measure the response from `Space` (`final_preview` is file 146), and `enter_open` in `--unicode` measures opening file 086 from `Enter`. In `--stress`, the report checks that the selection moved to files 147 and 148 before each `Space` while the previous preview stayed unchanged.
 - In the legacy automatic mode (pre-Mode-A baselines without `--baseline-manual`), `preview`, `final_preview` and `up_preview` measure the corresponding content or error from the arrow key input time.
 
 During a read, Revi keeps the previous text and its own title together for up to 40 ms while the tree moves immediately. The timer never delays a ready preview. `loading` counts frames containing `Loading…` during the Down sequence.

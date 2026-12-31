@@ -11,13 +11,13 @@ public static class TerminalApp
         var window = new MainWindow(session);
         while (!session.ShouldQuit)
         {
-            var changed = console.ReadInput(window, session);
+            var (changed, width, height) = console.ReadInput(window, session);
             if (session.ShouldQuit)
                 break;
             changed |= session.UpdateReads();
             if (session.ShouldQuit)
                 break;
-            console.Write(window.Render(Console.WindowWidth, Console.WindowHeight, Environment.TickCount64, changed));
+            console.Write(window.Render(width, height, Environment.TickCount64, changed));
             var delay = window.NextRefresh(Environment.TickCount64);
             var save = session.NextSaveDelay;
             console.Wait(session.PendingRead, delay < 0 ? save : save < 0 ? delay : Math.Min(delay, save));

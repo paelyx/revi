@@ -6,7 +6,8 @@ namespace Paelyx.Revi.Application;
 // Untouched runs reference the lazy source. A save holds a stable view even as typing continues.
 internal sealed class EditedLines : ITextLines
 {
-    private readonly record struct Run(int Start, int Length, FilePreview? Source, int Offset, string? Text, string Ending);
+    private readonly record struct Run(int Start, int Length, int Offset, FilePreview? Source,
+        ImmutableArray<(string Text, string Ending)> Inserted);
     private readonly ImmutableList<Run> _runs;
 
     private EditedLines(ImmutableList<Run> runs)
@@ -19,7 +20,7 @@ internal sealed class EditedLines : ITextLines
 
     private int Find(int line)
     {
-        var index = _runs.BinarySearch(new Run(line, 0, null, 0, null, ""), ByStart);
+        var index = _runs.BinarySearch(new Run(line, 0, 0, null, default), ByStart);
         return index >= 0 ? index : ~index - 1;
     }
 
@@ -30,32 +31,35 @@ internal sealed class EditedLines : ITextLines
         get
         {
             var run = _runs[Find(index)];
-            return run.Text ?? run.Source!.Lines[run.Offset + index - run.Start];
+            var offset = run.Offset + index - run.Start;
+            return run.Source?.Lines[offset] ?? run.Inserted[offset].Text;
         }
     }
 
     public string Ending(int index)
     {
         var run = _runs[Find(index)];
-        return run.Source?.Ending(run.Offset + index - run.Start) ?? run.Ending;
+        var offset = run.Offset + index - run.Start;
+        return run.Source?.Ending(offset) ?? run.Inserted[offset].Ending;
     }
 
     public static EditedLines Replace(FilePreview file, int first, int last, IReadOnlyList<(string Text, string Ending)> lines)
     {
-        var previous = file.Lines as EditedLines ?? new EditedLines([new(0, file.Lines.Count, file, 0, null, "")]);
+        var previous = file.Lines as EditedLines ?? new EditedLines([new(0, file.Lines.Count, 0, file, default)]);
         var runs = previous._runs;
         var left = previous.Find(first);
         var right = previous.Find(last);
         var head = runs[left];
         var tail = runs[right];
+        // A multiline paste stays one immutable run. Splitting it only adjusts offsets.
+        var inserted = new Run(first, lines.Count, 0, null, [.. lines]);
         if (head.Length == 1 && first == last && lines.Count == 1)
-            return new(runs.SetItem(left, head with { Text = lines[0].Text, Ending = lines[0].Ending, Source = null }));
+            return new(runs.SetItem(left, inserted));
 
         var replacement = new List<Run>();
         if (head.Start < first)
             replacement.Add(head with { Length = first - head.Start });
-        for (var i = 0; i < lines.Count; i++)
-            replacement.Add(new(first + i, 1, null, 0, lines[i].Text, lines[i].Ending));
+        replacement.Add(inserted);
         var skipped = last + 1 - tail.Start;
         if (skipped < tail.Length)
             replacement.Add(tail with { Start = first + lines.Count, Offset = tail.Offset + skipped, Length = tail.Length - skipped });

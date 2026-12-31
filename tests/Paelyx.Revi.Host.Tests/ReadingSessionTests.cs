@@ -390,9 +390,8 @@ public sealed class ReadingSessionTests
         var selection = new TextSelection(new TextPosition(2, 1), caret);
         tabA.Caret = caret;
         tabA.Selection = selection;
-        tabA.Scroll(2, 2);
-        tabA.ScrollHorizontally(8);
-        Assert.Equal((2, 8), (tabA.FirstLine, tabA.FirstColumn));
+        tabA.FollowCaret(2, 3, caret.Column);
+        Assert.Equal((2, 3), (tabA.FirstLine, tabA.FirstColumn));
 
         // Return to tree, preview C.cs and D.cs with Space
         Assert.True(session.FocusTree());
@@ -403,9 +402,9 @@ public sealed class ReadingSessionTests
         data.CompleteFileRead(2, ["c1", "c2", "c3", "c4"]);
         session.UpdateReads();
         Assert.Equal("C.cs", session.Preview?.RelativePath);
-        Assert.True(session.Scroll(1, 2));
+        Assert.True(session.Preview!.Scroll(1, 2));
         Assert.Equal(1, session.Preview?.FirstLine);
-        Assert.Equal((2, 8), (tabA.FirstLine, tabA.FirstColumn));
+        Assert.Equal((2, 3), (tabA.FirstLine, tabA.FirstColumn));
 
         session.MoveSelection(1); // D.cs
         Assert.True(session.PreviewSelected());
@@ -425,7 +424,7 @@ public sealed class ReadingSessionTests
         Assert.Equal(["edited1", "edited2", "edited3", "edited4", "edited5"], tabA.Content!.Lines);
         Assert.Equal(caret, tabA.Caret);
         Assert.Equal(selection, tabA.Selection);
-        Assert.Equal((2, 8), (tabA.FirstLine, tabA.FirstColumn));
+        Assert.Equal((2, 3), (tabA.FirstLine, tabA.FirstColumn));
 
         // Space on open A.cs uses in-memory modified buffer with zero new disk reads and independent scroll
         Assert.True(session.FocusTree());
@@ -434,8 +433,8 @@ public sealed class ReadingSessionTests
         Assert.True(session.PreviewSelected());
         Assert.Equal(readsBefore, data.FileReads.Count);
         Assert.Equal(["edited1", "edited2", "edited3", "edited4", "edited5"], session.Preview!.Content!.Lines);
-        Assert.Equal((0, 0), (session.Preview.FirstLine, session.Preview.FirstColumn));
-        Assert.Equal((2, 8), (tabA.FirstLine, tabA.FirstColumn));
+        Assert.Equal((0, 0), (session.FirstLine, session.FirstColumn));
+        Assert.Equal((2, 3), (tabA.FirstLine, tabA.FirstColumn));
     }
 
     [Fact]
@@ -810,12 +809,11 @@ public sealed class ReadingSessionTests
         Assert.True(tabA.Replace("a edited 1\na edited 2\na edited 3"));
         tabA.Caret = new TextPosition(2, 4);
         tabA.Selection = new TextSelection(new TextPosition(1, 0), new TextPosition(2, 4));
-        tabA.Scroll(1, 2);
-        tabA.ScrollHorizontally(8);
-        tabB.Caret = new TextPosition(1, 2);
-        tabB.Scroll(2, 2);
+        tabA.FollowCaret(2, 3, tabA.Caret.Column);
+        tabB.Caret = new TextPosition(3, 2);
+        tabB.FollowCaret(2, 3, tabB.Caret.Column);
         tabC.Caret = new TextPosition(3, 1);
-        tabC.Scroll(1, 2);
+        tabC.FollowCaret(3, 3, tabC.Caret.Column);
 
         // Return to tree, move selection to D.cs, activate A.cs
         session.FocusTree();
@@ -853,7 +851,7 @@ public sealed class ReadingSessionTests
         Assert.Equal(["a edited 1", "a edited 2", "a edited 3"], tabA.Content!.Lines);
         Assert.Equal(new TextPosition(2, 4), tabA.Caret);
         Assert.Equal(new TextSelection(new TextPosition(1, 0), new TextPosition(2, 4)), tabA.Selection);
-        Assert.Equal((1, 8), (tabA.FirstLine, tabA.FirstColumn));
+        Assert.Equal((1, 2), (tabA.FirstLine, tabA.FirstColumn));
         Assert.Equal((2, 0), (tabB.FirstLine, tabB.FirstColumn));
         Assert.Equal((1, 0), (tabC.FirstLine, tabC.FirstColumn));
     }
@@ -1088,11 +1086,10 @@ public sealed class ReadingSessionTests
         active.ApplyRead(active.Content! with { Version = "original" });
         Assert.True(session.Insert("edited "));
         var buffer = active.Content;
-        active.Caret = new TextPosition(2, 1);
+        active.Caret = new TextPosition(2, 4);
         var selection = new TextSelection(new TextPosition(1, 0), active.Caret);
         active.Selection = selection;
-        session.Scroll(2, 2);
-        session.ScrollHorizontally(8);
+        active.FollowCaret(1, 3, active.Caret.Column);
 
         session.FocusTree();
         MoveTo(session, "src", -1);
@@ -1138,7 +1135,7 @@ public sealed class ReadingSessionTests
         Assert.True(active.IsModified);
         Assert.Equal(selection.Active, active.Caret);
         Assert.Equal(selection, active.Selection);
-        Assert.Equal((2, 8), (session.FirstLine, session.FirstColumn));
+        Assert.Equal((2, 2), (session.FirstLine, session.FirstColumn));
     }
 
     [Fact]
@@ -1959,6 +1956,65 @@ public sealed class ReadingSessionTests
         Assert.Empty(data.Writes);
     }
 
+    [Theory]
+    [InlineData("1\uFE0F\u20E3")]
+    [InlineData("1\u20E3")]
+    public void MoveWord_KeycapBetweenIdentifiers_IsOneSeparateStepInBothDirections(string keycap)
+    {
+        using var session = PrepareEditor(new Builder().WithFiles("A"), lines: ["foo" + keycap + "bar2"]);
+        session.MoveWord(true, true);
+        Assert.Equal("foo", session.Editor!.SelectedText);
+        session.MoveWord(true, true);
+        Assert.Equal("foo" + keycap, session.Editor.SelectedText);
+        session.MoveWord(true, false);
+        session.MoveWord(false, true);
+        Assert.Equal("bar2", session.Editor.SelectedText);
+        session.MoveWord(false, true);
+        Assert.Equal(keycap + "bar2", session.Editor.SelectedText);
+    }
+
+    [Fact]
+    public void MoveWord_LongLine_UsesCurrentTextAcrossEditsAndReverseSteps()
+    {
+        var prefix = new string('x', 5000) + " ";
+        using var session = PrepareEditor(new Builder().WithFiles("A"), lines: [prefix + "one two"]);
+        session.MoveCaret(new(0, prefix.Length + 7), false);
+        session.MoveWord(false, true);
+        Assert.Equal("two", session.Editor!.SelectedText);
+        session.Insert("three four");
+        session.MoveWord(false, true);
+        Assert.Equal("four", session.Editor.SelectedText);
+        session.MoveWord(false, true);
+        Assert.Equal("three four", session.Editor.SelectedText);
+        session.MoveWord(false, false);
+        Assert.Equal(new TextPosition(0, prefix.Length), session.Editor.Caret);
+        session.MoveWord(false, false);
+        Assert.Equal(default, session.Editor.Caret);
+    }
+
+    [Fact]
+    public void LargePaste_SplittingAndJoiningNearTheStartPreservesPendingSnapshotAndTail()
+    {
+        var data = new Builder().WithFiles("A");
+        using var session = PrepareEditor(data, false);
+        var lines = Enumerable.Range(0, 100_000).Select(i => $"line {i}").ToArray();
+        session.Insert(string.Join('\n', lines));
+        session.SaveActive();
+        var snapshot = Assert.Single(data.Writes).Content;
+        session.MoveCaret(new(1, 0), false);
+        session.Insert("\n");
+        Assert.Equal("line 1", session.Editor!.Content!.Lines[2]);
+        session.Delete(false);
+        Assert.Equal("line 1", session.Editor.Content.Lines[1]);
+        Assert.True(session.Undo());
+        Assert.Equal("", session.Editor.Content.Lines[1]);
+        Assert.True(session.Undo());
+        Assert.Equal(lines, session.Editor.Content.Lines);
+        Assert.Equal(lines, snapshot.Lines);
+        Assert.Equal("\n", snapshot.Ending(1));
+        Assert.Equal("", snapshot.Ending(lines.Length - 1));
+    }
+
     [Fact]
     public void AutoSave_DebouncesBurstCoalescesTriggersAndSkipsCleanOrUndoneChanges()
     {
@@ -2034,8 +2090,7 @@ public sealed class ReadingSessionTests
         session.Insert("one\ntwo\nthree");
         var a = session.Editor!;
         session.MoveHorizontal(false, true);
-        a.Scroll(1, 2);
-        a.ScrollHorizontally(2);
+        a.FollowCaret(2, 3, a.Caret.Column);
         var state = (a.Caret, a.Selection, a.FirstLine, a.FirstColumn);
         session.FocusTree();
         session.MoveSelection(1);
@@ -2114,6 +2169,120 @@ public sealed class ReadingSessionTests
         session.UpdateReads();
         Assert.Null(session.Editor!.SaveError);
         Assert.False(session.Editor.IsModified);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Close_PreviewOpenedDuringWrite_CannotRestoreDiscardedTextOrOldVersion(bool auto)
+    {
+        var data = new Builder().WithFiles("A");
+        using var session = PrepareEditor(data, auto);
+        session.Insert("saved");
+        session.SaveActive();
+        if (!auto)
+            session.Insert("-discard");
+        session.CloseActiveTab();
+        if (!auto)
+            session.ResolveClose(false);
+        session.FocusTree();
+        session.PreviewSelected();
+        Assert.NotNull(session.Preview);
+        data.FinishSave(0);
+        session.UpdateReads();
+        Assert.Empty(session.Tabs);
+        Assert.Null(session.Preview);
+
+        session.OpenSelected();
+        Assert.Equal(2, data.FileReads.Count);
+        data.FileReads[1].Source.SetResult(new FilePreview(["saved"], Version: "saved0"));
+        session.UpdateReads();
+        Assert.Equal(["saved"], session.Editor!.Content!.Lines);
+        session.Insert("!");
+        session.SaveActive();
+        Assert.Equal("saved0", data.Writes[1].Version);
+    }
+
+    [Fact]
+    public void Close_PreviewOfAnotherFileSurvivesCompletion()
+    {
+        var data = new Builder().WithFiles("A", "B");
+        using var session = PrepareEditor(data);
+        session.Insert("saved");
+        session.CloseActiveTab();
+        session.FocusTree();
+        session.MoveSelection(1);
+        session.PreviewSelected();
+        var preview = session.Preview;
+        data.FinishSave(0);
+        session.UpdateReads();
+        Assert.Same(preview, session.Preview);
+        data.CompleteFileRead(1, "other");
+        session.UpdateReads();
+        Assert.Equal(["other"], session.DisplayedContent!.Lines);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void Close_AfterUndoAndSaveFailure_OnlyConflictRequiresExplicitClose(bool auto, bool undoFirst)
+    {
+        foreach (var error in new[] { SaveError.Conflict, SaveError.AccessDenied, SaveError.WriteFailed })
+        {
+            var data = new Builder().WithFiles("A");
+            using var session = PrepareEditor(data, auto);
+            session.Insert("temporary");
+            session.SaveActive();
+            if (undoFirst)
+                session.Undo();
+            data.FinishSave(0, error);
+            session.UpdateReads();
+            if (!undoFirst)
+                session.Undo();
+            Assert.False(session.Editor!.IsModified);
+            Assert.False(session.SaveActive());
+            session.Quit();
+            if (error == SaveError.Conflict)
+            {
+                Assert.True(session.ConfirmCloseConflict);
+                Assert.False(session.ShouldQuit);
+                Assert.True(session.CancelClose());
+                Assert.Single(session.Tabs);
+                session.Quit();
+                Assert.True(session.CloseWithoutSaving());
+            }
+            Assert.True(session.ShouldQuit);
+            Assert.Single(data.Writes);
+        }
+    }
+
+    [Fact]
+    public void Quit_MissingFileAfterConflictAndUndo_RequiresConfirmationWithoutWritingAgain()
+    {
+        var data = new Builder().WithFiles("A");
+        using var session = PrepareEditor(data);
+        session.Insert("local");
+        session.SaveActive();
+        data.FinishSave(0, SaveError.Conflict);
+        session.UpdateReads();
+        session.RequestReload();
+        session.ResolveReload(true);
+        data.FileReads[1].Source.SetResult(new FilePreview([], ReadError.NotFound));
+        session.UpdateReads();
+        Assert.Equal(SaveError.ReloadFailed, session.Editor!.SaveError);
+
+        session.Quit();
+        Assert.False(session.ShouldQuit);
+        Assert.False(session.CloseWithoutSaving());
+        Assert.True(session.Undo());
+        session.Quit();
+        Assert.True(session.ConfirmCloseConflict);
+        Assert.False(session.ResolveClose(true));
+        Assert.True(session.CloseWithoutSaving());
+        Assert.True(session.ShouldQuit);
+        Assert.Single(data.Writes);
     }
 
     [Fact]

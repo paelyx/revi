@@ -46,6 +46,7 @@ Pass a subdirectory or a file to open it directly.
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo in this tab, including after saving |
 | Ctrl+S | Save the active editor immediately, or retry a failed save |
 | Ctrl+R | After a save failure, ask before discarding local edits and reloading |
+| Alt+E | Go to the file whose save error blocked closing or quitting |
 | Ctrl+Q | Close all tabs, including pinned tabs, and return to the shell |
 
 Opening a file from a preview reuses its snapshot. Space on an open file shows the current text,
@@ -53,6 +54,9 @@ including local edits. Esc returns to the editor with its own selection, scroll 
 
 Word movement keeps letters, digits and underscores together, including `user_id2` and `camelCase`.
 Each punctuation mark or emoji is a separate step. Combining marks stay with their base character.
+
+The editor needs at least 32 columns and 4 rows. Dialogs need 6 rows. When the window is too small,
+Revi blocks editing and confirmation until you enlarge it. Ctrl+Q still exits a clean session.
 
 ## Saving
 
@@ -93,6 +97,9 @@ and keeps edits available. Copy the text with Ctrl+C, fix permissions or release
 retry with Ctrl+S. If another program changed or removed the file, preserve your edits elsewhere
 before confirming Ctrl+R. Reload only replaces the buffer after a successful editable read.
 Failed saves block closure of the entire group. Changes already saved remain on disk.
+An exclamation mark at the edge of the tab bar indicates a hidden tab with a save error.
+If you undo all unsaved changes, a failed write no longer prevents closing. After a conflict,
+confirm **Close without saving** to leave the external file untouched.
 
 Revi writes and flushes a temporary file in the same directory, compares the current file's SHA-256
 with the last loaded or saved bytes, then replaces the existing file. A missing target is never recreated.

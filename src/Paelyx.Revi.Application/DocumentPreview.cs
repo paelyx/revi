@@ -22,7 +22,6 @@ public sealed class DocumentPreview
     public string RelativePath { get; }
     public FilePreview? Content { get; private set; }
     public int FirstLine { get; private set; }
-    public int FirstColumn { get; private set; }
 
     internal long? PendingReadId { get; private set; }
     internal DocumentTab? SourceTab { get; private set; }
@@ -35,18 +34,6 @@ public sealed class DocumentPreview
             return false;
 
         FirstLine = line;
-        FirstColumn = 0;
-        _onViewChanged();
-        return true;
-    }
-
-    public bool ScrollHorizontally(int columns)
-    {
-        var next = Math.Max(0, FirstColumn + columns);
-        if (next == FirstColumn)
-            return false;
-
-        FirstColumn = next;
         _onViewChanged();
         return true;
     }

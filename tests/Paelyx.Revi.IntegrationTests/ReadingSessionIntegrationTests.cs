@@ -9,6 +9,50 @@ namespace Paelyx.Revi.IntegrationTests;
 public sealed class ReadingSessionIntegrationTests
 {
     [Fact]
+    public async Task Undo_JoiningCrAndLf_RestoresBothEndingsAndSavesOnlyTheNextEdit()
+    {
+        using var fixture = new Fixture().WithFile("a.txt", "a\rb\nc");
+        var path = fixture.PathOf("a.txt");
+        using var session = new ReadingSession(path, new ProjectReader(), new ProjectWriter(), new(false));
+        await WaitForPendingReadsAsync(session);
+        session.OpenSelected();
+        var tab = session.Editor!;
+        session.MoveCaret(new(1, 0), false);
+        session.Delete(true);
+        Assert.Equal(["a", "c"], tab.Content!.Lines);
+        Assert.Equal("\r\n", tab.Content.Ending(0));
+        Assert.Equal(new TextPosition(1, 0), tab.Caret);
+
+        session.MoveCaret(default, false);
+        session.MoveCaret(new(1, 0), true);
+        session.Delete(true);
+        Assert.Equal(["c"], tab.Content.Lines);
+        for (var pass = 0; pass < 2; pass++)
+        {
+            if (pass > 0)
+            {
+                Assert.True(session.Undo(redo: true));
+                Assert.Equal(["a", "c"], tab.Content.Lines);
+                Assert.True(session.Undo(redo: true));
+                Assert.Equal(["c"], tab.Content.Lines);
+            }
+            Assert.True(session.Undo());
+            Assert.Equal(new TextPosition(1, 0), tab.Caret);
+            Assert.Equal("a\r\n", tab.SelectedText);
+            Assert.True(session.Undo());
+            Assert.Equal(["a", "b", "c"], tab.Content.Lines);
+            Assert.Equal(new TextPosition(1, 0), tab.Caret);
+            Assert.False(tab.IsModified);
+        }
+
+        session.MoveCaret(new(1, 1), false);
+        session.Insert("!");
+        Assert.True(session.SaveActive());
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal("a\rb!\nc"u8.ToArray(), await File.ReadAllBytesAsync(path));
+    }
+
+    [Fact]
     public async Task BrowseNestedDirectoriesAndPreviewFiles_KeepsDiskUnchangedAndHandlesDisappearedPaths()
     {
         using var fixture = new Fixture()

@@ -3,9 +3,12 @@ using System.Text;
 
 namespace Paelyx.Revi.Application;
 
-internal static class WordNavigation
+internal sealed class WordNavigation
 {
-    public static TextPosition Step(IReadOnlyList<string> lines, TextPosition caret, bool forward)
+    private string? _line;
+    private readonly List<int> _starts = [];
+
+    public TextPosition Step(IReadOnlyList<string> lines, TextPosition caret, bool forward)
     {
         var index = caret.Line;
         while (true)
@@ -23,10 +26,24 @@ internal static class WordNavigation
         }
     }
 
-    // Scan graphemes in text order even when moving left. Keep the last token's start
-    // instead of repeatedly walking the line to find the previous grapheme.
-    private static int? FindBoundary(string line, int start, int end, bool forward)
+    // Keep sparse token starts for the last long line. A reverse step must start
+    // strictly before the caret, even when it lands exactly on a checkpoint.
+    private int? FindBoundary(string line, int start, int end, bool forward)
     {
+        var indexStarts = !forward && end > 4096;
+        if (indexStarts)
+        {
+            if (!ReferenceEquals(line, _line))
+            {
+                _line = line;
+                _starts.Clear();
+            }
+            var index = _starts.BinarySearch(end);
+            var before = index < 0 ? ~index : index;
+            if (before > 0)
+                start = _starts[before - 1];
+        }
+
         int? lastStart = null;
         var i = start;
         while (i < end)
@@ -42,11 +59,21 @@ internal static class WordNavigation
 
             if (forward)
                 return i;
+            if (indexStarts && (_starts.Count == 0 || token - _starts[^1] >= 256))
+                _starts.Add(token);
             lastStart = token;
         }
         return lastStart;
     }
 
-    private static bool IsWordCharacter(string line, int index) =>
-        line[index] == '_' || Rune.TryGetRuneAt(line, index, out var rune) && Rune.IsLetterOrDigit(rune);
+    private static bool IsWordCharacter(string line, int index)
+    {
+        if (char.IsAsciiDigit(line[index]))
+        {
+            var suffix = line.AsSpan(index + 1);
+            return !suffix.StartsWith("\u20E3", StringComparison.Ordinal)
+                && !suffix.StartsWith("\uFE0F\u20E3", StringComparison.Ordinal);
+        }
+        return line[index] == '_' || Rune.TryGetRuneAt(line, index, out var rune) && Rune.IsLetterOrDigit(rune);
+    }
 }

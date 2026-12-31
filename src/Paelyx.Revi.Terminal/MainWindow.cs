@@ -8,6 +8,7 @@ namespace Paelyx.Revi.Terminal;
 internal sealed partial class MainWindow(ReadingSession session, IClipboard? clipboard = null)
 {
     private readonly AnsiFrame _frame = new();
+    private readonly TerminalText.LineMap _lineMap = new();
     private (int X, int Y)? _cursor;
     private int _width;
     private int _height;
@@ -31,6 +32,8 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
 
     public string Render(int width, int height, long now = 0, bool changed = true)
     {
+        _availableRows = int.MaxValue;
+        ObserveSize(width, height);
         var resized = (_width, _height) != (width, height);
         // Navigation at a boundary can clear the reveal status without moving the cursor.
         if (!changed && !resized && _renderedTreeVersion == session.TreeVersion && NextRefresh(now) != 0)
@@ -50,12 +53,14 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             _frame.Clear();
         }
 
-        if (width < 32 || height < 4)
+        if (InputBlocked)
         {
+            _cursor = null;
             _tabBarWidth = -1;
             _renderedTreeVersion = -1;
             _renderedContentVersion = -1;
-            _frame.Write(0, 0, width, TerminalTheme.Text + TerminalText.Clip("Ctrl+Q Quit", width));
+            var hint = Dialog || session.CloseBlockedBy is not null ? "Resize to continue" : "Ctrl+Q Quit";
+            _frame.Write(0, 0, width, TerminalTheme.Text + TerminalText.Clip(hint, width));
             return _frame.Flush();
         }
 
@@ -274,7 +279,7 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
 
         if (start > 0 && used + 2 <= width - 1)
         {
-            builder.Append(TerminalTheme.Muted).Append('…').Append(TerminalTheme.Frame).Append('─');
+            builder.Append(Overflow(0, start)).Append(TerminalTheme.Frame).Append('─');
             used += 2;
         }
 
@@ -300,13 +305,21 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
 
         if (end < tabs.Count - 1 && used + 2 <= width)
         {
-            builder.Append(TerminalTheme.Frame).Append('─').Append(TerminalTheme.Muted).Append('…');
+            builder.Append(TerminalTheme.Frame).Append('─').Append(Overflow(end + 1, tabs.Count));
             used += 2;
         }
 
         var trailing = Math.Max(0, width - used);
         builder.Append(TerminalTheme.Frame).Append('─', trailing).Append('┐');
         _frame.Write(x, 0, width + 1, builder.ToString());
+    }
+
+    private string Overflow(int start, int end)
+    {
+        for (var i = start; i < end; i++)
+            if (session.Tabs[i].SaveError is not null)
+                return TerminalTheme.Error + "!";
+        return TerminalTheme.Muted + "…";
     }
 
     private bool IsTabBarDirty(int width)
@@ -457,7 +470,7 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         var editor = session.Editor;
         if (editor is not null && lines.Count > 0)
         {
-            var cell = TerminalText.Cell(lines[editor.Caret.Line], editor.Caret.Column);
+            var cell = _lineMap.Cell(lines[editor.Caret.Line], editor.Caret.Column);
             editor.FollowCaret(Rows, textWidth - digits - 2, cell);
             _cursor = (x + 1 + digits + 2 + cell - editor.FirstColumn, 1 + editor.Caret.Line - editor.FirstLine);
         }
@@ -514,7 +527,7 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
     private string FormatLine(string source, int index, int width, int digits, int from, int to, bool editor)
     {
         var number = (index + 1).ToString(CultureInfo.InvariantCulture).PadLeft(digits);
-        var text = TerminalText.Slice(source, width - digits - 2, session.FirstColumn, out _, from, to, editor);
+        var text = TerminalText.Slice(source, width - digits - 2, session.FirstColumn, out _, from, to, editor, _lineMap);
         return $"{TerminalTheme.Muted}{number}  {TerminalTheme.Text}{text}";
     }
 
@@ -523,9 +536,11 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         var targets = session.ClosePrompt;
         var group = targets?.Count > 1;
         string[] actions = session.ConfirmReload ? ["Reload", "Cancel"] :
+            session.ConfirmCloseConflict ? ["Close without saving", "Cancel"] :
             group ? ["Save All", "Discard All", "Cancel"] : ["Save", "Discard", "Cancel"];
         var choice = actions[_choice];
-        var heading = session.ConfirmReload ? "Discard edits and reload?" : "Unsaved changes";
+        var heading = session.ConfirmReload ? "Discard edits and reload?" :
+            session.ConfirmCloseConflict ? "File conflict" : "Unsaved changes";
         var limit = width - 2;
         for (var row = 0; row < Rows; row++)
         {
@@ -557,22 +572,26 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             return "←→ Choose   Enter Confirm   Esc Cancel   PgUp/PgDn Files";
         if (_notice is not null)
             return _notice;
-        var tab = session.ActiveTab;
-        if (tab?.SaveError is { } error)
+        if (session.CloseBlockedBy is { SaveError: { } blocked } failed && failed != session.Editor)
         {
-            var message = error switch
-            {
-                SaveError.Conflict => "File changed or deleted",
-                SaveError.AccessDenied => "Access denied",
-                SaveError.ReloadFailed => "Reload failed",
-                _ => "Save failed"
-            };
-            return $"{message}. Ctrl+S retry, Ctrl+C copy, Ctrl+R reload  {tab.Path}";
+            var prefix = $"Alt+E  {SaveReason(blocked)}  ";
+            var path = prefix.Length + UnicodeCalculator.GetWidth(failed.Path) <= _width - 2 ? failed.Path : failed.RelativePath;
+            return prefix + path;
         }
+        if (session.ActiveTab is { SaveError: { } error } tab)
+            return $"{SaveReason(error)}  {tab.Path}  Ctrl+S retry, Ctrl+C copy, Ctrl+R reload";
         if (session.Editor?.Content?.ReadOnlyReason is { } reason)
             return reason == ReadError.AccessDenied ? "Read-only. No write access." : "Read-only. Editing requires UTF-8.";
         return session.Settings.Warning;
     }
+
+    private static string SaveReason(SaveError error) => error switch
+    {
+        SaveError.Conflict => "File conflict",
+        SaveError.AccessDenied => "Access denied",
+        SaveError.ReloadFailed => "Reload failed",
+        _ => "Save failed"
+    };
 
     private void DrawStatus(int width, int y)
     {

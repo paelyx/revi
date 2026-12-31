@@ -88,9 +88,26 @@ public sealed partial class DocumentTab
         var range = Selection ?? new TextSelection(Caret, deleteForward is { } forward ? Step(forward) : Caret);
         var start = range.Start;
         var end = range.End;
-        var removed = Extract(start, end);
         text = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n')
             .Replace("\n", file.NewLine, StringComparison.Ordinal);
+
+        // A splice can join a lone CR and LF. Include both halves in the edit so
+        // undo never has to address a position inside the resulting CRLF.
+        var beforeLf = (text.Length == 0 || text.EndsWith('\r'))
+            && end.Column == file.Lines[end.Line].Length && file.Ending(end.Line) == "\n";
+        if (start is { Line: > 0, Column: 0 } && file.Ending(start.Line - 1) == "\r"
+            && (text.StartsWith('\n') || (text.Length == 0 && beforeLf)))
+        {
+            start = new(start.Line - 1, file.Lines[start.Line - 1].Length);
+            text = "\r" + text;
+        }
+        if (beforeLf && text.EndsWith('\r'))
+        {
+            end = new(end.Line + 1, 0);
+            text += "\n";
+        }
+
+        var removed = Extract(start, end);
         if (removed == text)
             return Move(end, false);
 

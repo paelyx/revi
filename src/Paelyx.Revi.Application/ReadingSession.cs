@@ -48,7 +48,7 @@ public sealed partial class ReadingSession : IDisposable
     public DocumentPreview? Preview { get; private set; }
     public FilePreview? DisplayedContent => Preview is not null ? Preview.Content : ActiveTab?.Content;
     public int FirstLine => Preview?.FirstLine ?? ActiveTab?.FirstLine ?? 0;
-    public int FirstColumn => Preview?.FirstColumn ?? ActiveTab?.FirstColumn ?? 0;
+    public int FirstColumn => Preview is null ? ActiveTab?.FirstColumn ?? 0 : 0;
     public long TreeVersion { get; private set; }
     public long ContentVersion { get; private set; }
 
@@ -803,30 +803,6 @@ public sealed partial class ReadingSession : IDisposable
             ContentVersion++;
 
         return changed;
-    }
-
-    public bool Scroll(int delta, int rows)
-    {
-        CancelReveal();
-        if (Preview is not null)
-            return Preview.Scroll(delta, rows);
-
-        if (ActiveTab is not null)
-            return ActiveTab.Scroll(delta, rows);
-
-        return false;
-    }
-
-    public bool ScrollHorizontally(int columns)
-    {
-        CancelReveal();
-        if (Preview is not null)
-            return Preview.ScrollHorizontally(columns);
-
-        if (ActiveTab is not null)
-            return ActiveTab.ScrollHorizontally(columns);
-
-        return false;
     }
 
     public void Dispose()

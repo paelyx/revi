@@ -6,6 +6,24 @@ public sealed partial class ReadingSession
     private CloseRequest? _close;
     public bool ShouldQuit { get; private set; }
     public IReadOnlyList<DocumentTab>? ClosePrompt { get; private set; }
+    public bool ConfirmCloseConflict { get; private set; }
+    public DocumentTab? CloseBlockedBy { get; private set; }
+
+    public bool FocusCloseError()
+    {
+        if (CloseBlockedBy is not { SaveError: not null } tab)
+            return false;
+        CancelReveal();
+        ClearPreview();
+        if (ActiveTab != tab)
+            Flush(ActiveTab);
+        ActiveTab = tab;
+        Focus = SessionFocus.Document;
+        CloseBlockedBy = null;
+        TreeVersion++;
+        ContentVersion++;
+        return true;
+    }
 
     public bool TogglePin()
     {
@@ -28,6 +46,7 @@ public sealed partial class ReadingSession
         if (_close is not null || ConfirmReload || (!quit && targets.Length == 0))
             return false;
         CancelReveal();
+        CloseBlockedBy = null;
         _close = new(targets, quit);
         if (!Settings.AutoSave)
         {
@@ -50,7 +69,7 @@ public sealed partial class ReadingSession
 
     public bool ResolveClose(bool save)
     {
-        if (_close is null || ClosePrompt is null)
+        if (_close is null || ClosePrompt is null || ConfirmCloseConflict)
             return false;
         var dirty = ClosePrompt;
         ClosePrompt = null;
@@ -74,34 +93,64 @@ public sealed partial class ReadingSession
             return false;
         _close = null;
         ClosePrompt = null;
+        ConfirmCloseConflict = false;
         ContentVersion++;
         return true;
     }
 
-    private bool FinishClose()
+    public bool CloseWithoutSaving()
+    {
+        if (!ConfirmCloseConflict || _close is null)
+            return false;
+        ClosePrompt = null;
+        ConfirmCloseConflict = false;
+        return FinishClose(conflictsConfirmed: true);
+    }
+
+    private bool BlockClose(DocumentTab tab)
+    {
+        CloseBlockedBy = tab;
+        return CancelClose();
+    }
+
+    private bool FinishClose(bool conflictsConfirmed = false)
     {
         var request = _close!;
+        List<DocumentTab>? conflicts = null;
         foreach (var tab in request.Targets)
         {
             if (_writes.ContainsKey(tab))
                 return false;
+            if (!tab.IsModified)
+            {
+                if (!conflictsConfirmed && tab.SaveError is SaveError.Conflict or SaveError.ReloadFailed)
+                    (conflicts ??= []).Add(tab);
+                continue;
+            }
             if (request.Discard)
                 continue;
             if (tab.SaveError is not null)
+                return BlockClose(tab);
+            if (!Settings.AutoSave)
                 return CancelClose();
-            if (tab.IsModified)
-            {
-                if (!Settings.AutoSave)
-                    return CancelClose();
-                Flush(tab);
-                return false;
-            }
+            Flush(tab);
+            return false;
+        }
+
+        if (conflicts is not null)
+        {
+            ClosePrompt = conflicts;
+            ConfirmCloseConflict = true;
+            ContentVersion++;
+            return true;
         }
 
         _close = null;
         ShouldQuit = request.Quit;
         foreach (var tab in request.Targets)
         {
+            if (Preview?.Path == tab.Path)
+                ClearPreview();
             CancelTabRead(tab);
             tab.ClearPendingRead();
             var index = _tabs.IndexOf(tab);

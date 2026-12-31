@@ -70,6 +70,8 @@ internal sealed class WindowsConsole : IDisposable
     {
         [FieldOffset(0)] public ushort Type;
         [FieldOffset(4)] public int Down;
+        [FieldOffset(4)] public short Width;
+        [FieldOffset(6)] public short Height;
         [FieldOffset(8)] public ushort Repeat;
         [FieldOffset(10)] public ushort Key;
         [FieldOffset(14)] public ushort Character;
@@ -78,17 +80,21 @@ internal sealed class WindowsConsole : IDisposable
 
     private readonly InputRecord[] _batch = new InputRecord[64];
 
-    public bool ReadInput(MainWindow window, ReadingSession session)
+    public (bool Changed, int Width, int Height) ReadInput(MainWindow window, ReadingSession session)
     {
-        if (!_ready.WaitOne(0))
-            return false;
-        if (!ReadConsoleInputW(_input, _batch, _batch.Length, out var count))
+        var count = 0;
+        if (_ready.WaitOne(0) && !ReadConsoleInputW(_input, _batch, _batch.Length, out count))
             throw new Win32Exception();
 
+        var width = Console.WindowWidth;
+        var height = Console.WindowHeight;
+        window.ObserveSize(width, height);
         var changed = false;
         for (var i = 0; i < count && !session.ShouldQuit; i++)
         {
             var record = _batch[i];
+            if (record.Type == 4)
+                window.ObserveSize(record.Width, record.Height);
             if (record.Type == 16 && record.Down == 0)
                 session.LostFocus();
             if (record.Type != 1 || record.Down == 0 || record.Key > 255)
@@ -98,7 +104,7 @@ internal sealed class WindowsConsole : IDisposable
             for (var n = 0; n < record.Repeat && !session.ShouldQuit; n++)
                 changed |= window.Handle(key);
         }
-        return changed;
+        return (changed, width, height);
     }
 
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]

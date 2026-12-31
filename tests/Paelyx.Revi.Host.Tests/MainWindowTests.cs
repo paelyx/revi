@@ -352,7 +352,7 @@ public sealed class MainWindowTests
         Assert.Contains("l2", previewFrame);
         Assert.DoesNotContain("l3", previewFrame);
 
-        Assert.True(session.Scroll(2, 2));
+        Assert.True(session.Preview!.Scroll(2, 2));
         Assert.Equal(2, session.FirstLine);
         var paged = window.Render(60, 6);
         Assert.Contains("l3", paged);
@@ -1019,6 +1019,127 @@ public sealed class MainWindowTests
         window.Handle(Key(ConsoleKey.RightArrow));
         window.Handle(Key(ConsoleKey.Enter));
         Assert.True(session.ShouldQuit);
+    }
+
+    [Theory]
+    [InlineData(31, 8)]
+    [InlineData(80, 3)]
+    public void Handle_SmallWindowBlocksEditsEvenWithinResizeBatchButAllowsCleanQuit(int width, int height)
+    {
+        var data = new Builder().WithFile("a.txt", "original");
+        using var session = new ReadingSession(".", data);
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        window.Render(80, 8);
+        window.ObserveSize(width, height);
+        var x = new ConsoleKeyInfo('x', ConsoleKey.X, false, false, false);
+        Assert.False(window.Handle(x));
+        Assert.Contains("Ctrl+Q Quit", window.Render(width, height));
+        Assert.False(window.Handle(x));
+        Assert.False(window.Handle(Key(ConsoleKey.Delete)));
+        window.ObserveSize(80, 8);
+        Assert.False(window.Handle(x));
+        Assert.Equal(Timeout.Infinite, session.NextSaveDelay);
+        Assert.Contains("original", window.Render(80, 8));
+        Assert.True(window.Handle(x));
+        Assert.True(window.Handle(Key(ConsoleKey.Z, ConsoleModifiers.Control)));
+        window.Render(width, height);
+        Assert.True(window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control)));
+        Assert.True(session.ShouldQuit);
+    }
+
+    [Fact]
+    public void Handle_ResizeAndQuitInOneBatchCannotConfirmAnInvisibleDialog()
+    {
+        using var session = Prepare(new Builder().WithFile("a.txt", "original"));
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local ");
+        window.Render(80, 8);
+
+        window.ObserveSize(80, 4);
+        Assert.True(window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control)));
+        window.ObserveSize(80, 8);
+        Assert.False(window.Handle(Key(ConsoleKey.Enter)));
+        Assert.Null(session.PendingRead);
+        Assert.Contains("Unsaved changes", window.Render(80, 8));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Handle_HiddenDialogRequiresResizeBeforeConfirmation(bool reload)
+    {
+        using var session = Prepare(new Builder().WithFile("a.txt", "original"));
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local ");
+        window.Render(80, 8);
+        if (reload)
+        {
+            session.Editor!.SaveError = SaveError.Conflict;
+            window.Handle(Key(ConsoleKey.R, ConsoleModifiers.Control));
+            Assert.Contains("Reload", window.Render(80, 8));
+        }
+        var small = window.Render(31, 8);
+        if (!reload)
+        {
+            Assert.True(window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control)));
+            small = window.Render(31, 8);
+        }
+        Assert.Contains("Resize", small);
+        Assert.False(window.Handle(Key(ConsoleKey.RightArrow)));
+        Assert.False(window.Handle(Key(ConsoleKey.Enter)));
+        Assert.False(session.ShouldQuit);
+        Assert.Null(session.PendingRead);
+        Assert.Contains(reload ? "Reload" : "Unsaved changes", window.Render(80, 8));
+        Assert.True(window.Handle(Key(ConsoleKey.Escape)));
+        Assert.Contains("local original", window.Render(80, 8));
+    }
+
+    [Fact]
+    public void Handle_HiddenSaveFailureMarksOverflowAndOffersShortcutWhenQuitIsBlocked()
+    {
+        var data = new Builder().WithFile("aaa.txt", "a").WithFile("bbb.txt", "b")
+            .WithFile("ccc.txt", "c").WithFile("ddd.txt", "d");
+        var writer = new DelayedWriter();
+        using var session = new ReadingSession(".", data, writer);
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local");
+        for (var i = 0; i < 3; i++)
+        {
+            window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt));
+            window.Handle(Key(ConsoleKey.DownArrow));
+            window.Handle(Key(ConsoleKey.Enter));
+            session.UpdateReads();
+        }
+        Assert.Contains("…", window.Render(40, 8));
+        writer.Pending.SetResult(new(Error: SaveError.Conflict));
+        session.UpdateReads();
+        Assert.Contains(TerminalTheme.Error + "!", window.Render(40, 8));
+        Assert.True(window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control)));
+        var blocked = window.Render(40, 8);
+        Assert.Contains("Alt+E", blocked);
+        Assert.Contains("File conflict", blocked);
+        Assert.Contains("aaa.txt", blocked);
+        Assert.False(session.ShouldQuit);
+        Assert.True(window.Handle(Key(ConsoleKey.E, ConsoleModifiers.Alt)));
+        Assert.Equal("aaa.txt", session.Editor!.Name);
+        Assert.Contains("locala", window.Render(40, 8));
+        Assert.True(session.Undo());
+        window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        Assert.Contains("Close without saving", window.Render(80, 8));
+        window.Handle(Key(ConsoleKey.Enter));
+        Assert.True(session.ShouldQuit);
+    }
+
+    private sealed class DelayedWriter : IFileWriter
+    {
+        public TaskCompletionSource<SaveResult> Pending { get; } = new();
+        public Task<SaveResult> SaveAsync(string path, FilePreview snapshot, string expectedVersion) => Pending.Task;
     }
 
     private sealed class Clipboard : IClipboard

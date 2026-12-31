@@ -10,9 +10,23 @@ internal sealed partial class MainWindow
     private int _choice;
     private int _firstPath;
     private bool Dialog => session.ConfirmReload || session.ClosePrompt is not null;
+    private int _availableRows = int.MaxValue;
+    private bool InputBlocked => _availableRows < (Dialog ? 6 : 4);
+
+    // A resize and keystrokes may arrive in the same batch. Only a visible frame
+    // can re-enable input after a shrink, even if the next event enlarges the window.
+    public void ObserveSize(int width, int height)
+    {
+        _availableRows = width < 32 ? 0 : Math.Min(_availableRows, height);
+        if (InputBlocked)
+            _highSurrogate = null;
+    }
 
     public bool Handle(ConsoleKeyInfo key)
     {
+        if (InputBlocked)
+            return !Dialog && key is { Key: ConsoleKey.Q, Modifiers: ConsoleModifiers.Control } && session.Quit();
+
         if (Dialog)
             return HandleDialog(key);
 
@@ -42,6 +56,7 @@ internal sealed partial class MainWindow
             {
                 ConsoleKey.F1 => session.RevealActiveFile(),
                 ConsoleKey.D1 => session.FocusTree(),
+                ConsoleKey.E => session.FocusCloseError(),
                 ConsoleKey.W => session.CloseActiveTab(),
                 ConsoleKey.X => session.CloseOthers(),
                 ConsoleKey.P => session.TogglePin(),
@@ -58,7 +73,7 @@ internal sealed partial class MainWindow
 
     private bool HandleDialog(ConsoleKeyInfo key)
     {
-        var count = session.ConfirmReload ? 2 : 3;
+        var count = session.ConfirmReload || session.ConfirmCloseConflict ? 2 : 3;
         switch (key.Key)
         {
             case ConsoleKey.UpArrow or ConsoleKey.LeftArrow:
@@ -79,6 +94,8 @@ internal sealed partial class MainWindow
                     session.ResolveReload(!cancel);
                 else if (cancel)
                     session.CancelClose();
+                else if (session.ConfirmCloseConflict)
+                    session.CloseWithoutSaving();
                 else
                     session.ResolveClose(_choice == 0);
                 _choice = _firstPath = 0;
@@ -129,7 +146,7 @@ internal sealed partial class MainWindow
                     var delta = key.Key is ConsoleKey.UpArrow or ConsoleKey.PageUp ? -1 : 1;
                     var page = key.Key is ConsoleKey.PageDown or ConsoleKey.PageUp;
                     var line = Math.Clamp(tab.Caret.Line + delta * (page ? Rows : 1), 0, content.Lines.Count - 1);
-                    var cell = tab.PreferredColumn ?? TerminalText.Cell(content.Lines[tab.Caret.Line], tab.Caret.Column);
+                    var cell = tab.PreferredColumn ?? _lineMap.Cell(content.Lines[tab.Caret.Line], tab.Caret.Column);
                     if (page)
                         tab.Scroll(delta * Rows, Rows);
                     return session.MoveCaret(new(line, TerminalText.Column(content.Lines[line], cell)), extend, cell);
