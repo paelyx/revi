@@ -650,6 +650,40 @@ public sealed class ReadingSessionIntegrationTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Search_UsesOpenUtf8TextAndLeavesOriginalBytesIntact(bool readOnly)
+    {
+        using var fixture = new Fixture().WithFile("a.txt", "\uFEFFкот\r\n猫\nКОТ");
+        var path = fixture.PathOf("a.txt");
+        var before = File.ReadAllBytes(path);
+        if (readOnly)
+            File.SetAttributes(path, FileAttributes.ReadOnly);
+        try
+        {
+            using var session = new ReadingSession(path, new ProjectReader(), new ProjectWriter(), new(false));
+            await WaitForPendingReadsAsync(session);
+            session.OpenSelected();
+            Assert.Equal(!readOnly, session.Insert("кот\n"));
+            session.OpenSearch();
+            session.InsertSearchText("Кот");
+            await WaitForPendingReadsAsync(session);
+            Assert.Equal(readOnly ? 2 : 3, session.Search!.Count);
+            session.MoveMatch(true);
+            Assert.Equal(new TextPosition(readOnly ? 2 : 3, 0), session.Editor!.Caret);
+            session.CloseSearch();
+            Assert.Equal(!readOnly, session.Editor.IsModified);
+            Assert.Equal(before, File.ReadAllBytes(path));
+            Assert.Single(Directory.GetFiles(fixture.Root));
+        }
+        finally
+        {
+            if (readOnly)
+                File.SetAttributes(path, FileAttributes.Normal);
+        }
+    }
+
     private static async Task<HighlightLines> HighlightAsync(ReadingSession session)
     {
         session.HighlightVisibleLines(4);

@@ -108,7 +108,8 @@ internal static class TerminalText
 
     public static string Slice(string text, int width, int offset, out bool clipped,
         int selectFrom = -1, int selectTo = -1, bool editor = false, LineMap? map = null,
-        ReadOnlySpan<HighlightSpan> spans = default, string baseColor = TerminalTheme.Text)
+        ReadOnlySpan<HighlightSpan> spans = default, string baseColor = TerminalTheme.Text,
+        DocumentSearch? search = null, int line = 0)
     {
         clipped = false;
         if (width <= 0)
@@ -117,7 +118,11 @@ internal static class TerminalText
         // Include one more character to catch a combining mark at the right edge.
         var prefix = (int)Math.Min(text.Length, (long)offset + width + 1);
         var ascii = !text.AsSpan(0, prefix).ContainsAnyExceptInRange(' ', '~');
-        if (selectFrom < 0 && spans.IsEmpty && ascii)
+        var (start, columns) = map?.Start(text, offset) ?? default;
+        if (offset > 0 && ascii)
+            start = columns = Math.Min(offset, text.Length);
+        ReadOnlySpan<TextPosition> matches = search is { Count: > 0 } ? search.MatchesOnLine(line, start) : [];
+        if (selectFrom < 0 && spans.IsEmpty && matches.IsEmpty && ascii)
         {
             if (offset >= text.Length)
                 return "";
@@ -126,14 +131,11 @@ internal static class TerminalText
         }
 
         var result = new StringBuilder(Math.Min(width, text.Length));
-        var (start, columns) = map?.Start(text, offset) ?? default;
-        if (offset > 0 && ascii)
-            start = columns = Math.Min(offset, text.Length);
         var last = 0;
-        var highlighted = false;
+        var background = TerminalTheme.Background;
         var foreground = baseColor;
         var lastForeground = foreground;
-        var lastSelected = false;
+        var lastBackground = background;
         var ellipsis = false;
         if (start > 0 && !spans.IsEmpty)
         {
@@ -176,7 +178,7 @@ internal static class TerminalText
                 {
                     result.Length = last;
                     foreground = lastForeground;
-                    highlighted = lastSelected;
+                    background = lastBackground;
                 }
                 ellipsis = true;
                 break;
@@ -184,17 +186,25 @@ internal static class TerminalText
 
             last = result.Length;
             lastForeground = foreground;
-            lastSelected = highlighted;
+            lastBackground = background;
             while (!spans.IsEmpty && index >= spans[0].End)
                 spans = spans[1..];
             var color = !spans.IsEmpty && index >= spans[0].Start ? TerminalTheme.Foreground(spans[0].Kind) : baseColor;
             if (foreground != color)
                 result.Append(color);
             foreground = color;
-            var selected = index >= selectFrom && index < selectTo;
-            if (selected != highlighted)
-                result.Append(selected ? TerminalTheme.Selection : TerminalTheme.Background);
-            highlighted = selected;
+            var fill = index >= selectFrom && index < selectTo ? TerminalTheme.Selection : TerminalTheme.Background;
+            while (!matches.IsEmpty && matches[0].Column + search!.Query.Length <= index)
+                matches = matches[1..];
+            if (!matches.IsEmpty && matches[0].Column < index + length)
+            {
+                var active = search!.Current;
+                fill = active is { } hit && hit.Line == line && hit.Column < index + length && hit.Column + search.Query.Length > index
+                    ? TerminalTheme.CurrentMatch : TerminalTheme.Match;
+            }
+            if (fill != background)
+                result.Append(fill);
+            background = fill;
             result.Append(element);
         }
         if (foreground != baseColor)
@@ -202,9 +212,9 @@ internal static class TerminalText
         if (!clipped && selectTo > text.Length && columns - offset < width && columns >= offset)
         {
             result.Append(TerminalTheme.Selection).Append(' ');
-            highlighted = true;
+            background = TerminalTheme.Selection;
         }
-        if (highlighted)
+        if (background != TerminalTheme.Background)
             result.Append(TerminalTheme.Background);
         return ellipsis ? result.Append('…').ToString() : result.ToString();
     }

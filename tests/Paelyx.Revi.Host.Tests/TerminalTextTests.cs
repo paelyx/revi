@@ -7,6 +7,29 @@ namespace Paelyx.Revi.Host.Tests;
 public sealed class TerminalTextTests
 {
     [Theory]
+    [InlineData("abcabc", "abc", 1, 4, "bc", "ab")]
+    [InlineData("\t界\t界", "\t界", 2, 6, "  界", "  ")]
+    [InlineData("a\u0301 a\u0301", "\u0301", 0, 3, "a\u0301", "a\u0301")]
+    public void Slice_HighlightsVisiblePartsAndResetsColors(string text, string query, int offset, int width,
+        string first, string second)
+    {
+        var tab = new DocumentTab("a", "a", "a", () => { });
+        tab.ApplyRead(new([text]));
+        var search = new DocumentSearch(tab);
+        search.Replace(0, 0, query);
+        search.Complete(SearchMatches.Find(tab.Snapshot!.Value, query, default));
+        Assert.Equal(default, tab.Caret);
+        var actual = TerminalText.Slice(text, width, offset, out _, editor: true,
+            spans: [new(0, text.Length, HighlightKind.Comment)], baseColor: TerminalTheme.Code, search: search);
+
+        Assert.Contains(TerminalTheme.CurrentMatch + first, actual);
+        Assert.Contains(TerminalTheme.Match + second, actual);
+        Assert.StartsWith(TerminalTheme.Foreground(HighlightKind.Comment), actual);
+        Assert.EndsWith(TerminalTheme.Code + TerminalTheme.Background, actual);
+    }
+
+    [Theory]
+
     [InlineData(0, 9, true)]
     [InlineData(3, 10, true)]
     [InlineData(5, 6, false)]

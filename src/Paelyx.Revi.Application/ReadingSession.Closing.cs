@@ -13,6 +13,7 @@ public sealed partial class ReadingSession
     {
         if (CloseBlockedBy is not { SaveError: not null } tab)
             return false;
+        CloseSearch();
         CancelReveal();
         ClearPreview();
         if (ActiveTab != tab)
@@ -45,6 +46,7 @@ public sealed partial class ReadingSession
     {
         if (_close is not null || ConfirmReload || (!quit && targets.Length == 0))
             return false;
+        CloseSearch();
         CancelReveal();
         CloseBlockedBy = null;
         _close = new(targets, quit, AwaitingDecision: !Settings.AutoSave);

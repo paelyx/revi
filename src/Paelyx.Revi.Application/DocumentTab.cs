@@ -29,6 +29,14 @@ public sealed partial class DocumentTab
 
     internal long? PendingReadId { get; private set; }
 
+    internal readonly record struct View(TextPosition Caret, TextSelection? Selection, int? PreferredColumn,
+        int FirstLine, int FirstColumn);
+
+    internal View CaptureView() => new(Caret, Selection, PreferredColumn, FirstLine, FirstColumn);
+
+    internal void RestoreView(View view) =>
+        (Caret, Selection, PreferredColumn, FirstLine, FirstColumn) = view;
+
     public bool Scroll(int delta, int rows)
     {
         var last = Math.Max(0, (Content?.Lines.Count ?? 0) - Math.Max(1, rows));

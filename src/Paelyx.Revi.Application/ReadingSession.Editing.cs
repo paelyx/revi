@@ -55,6 +55,7 @@ public sealed partial class ReadingSession
         var revision = tab.Revision;
         if (!edit(tab))
             return false;
+        CancelSearch();
         if (tab.Revision == revision)
             return true;
 
@@ -185,6 +186,7 @@ public sealed partial class ReadingSession
         if (Editor is not { SaveError: not null, PendingReadId: null } tab || _writes.ContainsKey(tab) || _close is not null)
             return false;
         CancelReveal();
+        CloseSearch();
         ConfirmReload = true;
         ContentVersion++;
         return true;

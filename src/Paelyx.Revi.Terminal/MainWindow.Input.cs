@@ -141,6 +141,11 @@ internal sealed partial class MainWindow
 
     private bool HandleDocument(ConsoleKeyInfo key)
     {
+        if (key is { Key: ConsoleKey.F, Modifiers: ConsoleModifiers.Control })
+            return session.OpenSearch();
+        if (session.Search is not null)
+            return HandleSearch(key);
+
         if (session.Editor is not { Content: { Error: null, Lines.Count: > 0 } content } tab)
             return false;
 
@@ -193,7 +198,27 @@ internal sealed partial class MainWindow
             }
         }
 
-        if (!content.CanEdit || (key.Modifiers & ~ConsoleModifiers.Shift) is not (0 or (ConsoleModifiers.Control | ConsoleModifiers.Alt))
+        return content.CanEdit && TypeCharacter(key);
+    }
+
+    private bool HandleSearch(ConsoleKeyInfo key) => (key.Key, key.Modifiers) switch
+    {
+        (ConsoleKey.Enter or ConsoleKey.F3, 0) => session.MoveMatch(true),
+        (ConsoleKey.Enter or ConsoleKey.F3, ConsoleModifiers.Shift) => session.MoveMatch(false),
+        (ConsoleKey.Escape, 0) => session.CloseSearch(),
+        (ConsoleKey.V, ConsoleModifiers.Control) => Paste(),
+        (ConsoleKey.R, ConsoleModifiers.Control) => session.RequestReload(),
+        (ConsoleKey.S, ConsoleModifiers.Control) => session.SaveActive(),
+        (ConsoleKey.LeftArrow or ConsoleKey.RightArrow, 0) => session.MoveSearchCaret(key.Key == ConsoleKey.RightArrow),
+        (ConsoleKey.Home or ConsoleKey.End, 0) => session.MoveSearchCaret(key.Key == ConsoleKey.End, edge: true),
+        (ConsoleKey.Backspace or ConsoleKey.Delete, 0) => session.DeleteSearchText(key.Key == ConsoleKey.Delete),
+        (ConsoleKey.Spacebar, 0 or ConsoleModifiers.Shift) => Insert(" "),
+        _ => TypeCharacter(key)
+    };
+
+    private bool TypeCharacter(ConsoleKeyInfo key)
+    {
+        if ((key.Modifiers & ~ConsoleModifiers.Shift) is not (0 or (ConsoleModifiers.Control | ConsoleModifiers.Alt))
             || char.IsControl(key.KeyChar))
             return false;
         var previous = _highSurrogate;
@@ -210,6 +235,12 @@ internal sealed partial class MainWindow
 
     private bool Insert(string text)
     {
+        if (session.Search is not null)
+        {
+            if (text.AsSpan().ContainsAny('\r', '\n'))
+                _notice = "Find accepts one line only.";
+            return session.InsertSearchText(text);
+        }
         var changed = session.Insert(text);
         if (!changed && session.Editor?.EditTooLarge == true)
             _notice = "Edit exceeds 2 MiB limit.";

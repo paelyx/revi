@@ -43,6 +43,9 @@ Pass a subdirectory or a file to open it directly.
 | Enter / Tab | Insert a line break or a tab in the editor |
 | Backspace / Delete | Remove the selection or one grapheme before / after the caret. At line boundaries join lines |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy or cut the selection, or paste clipboard text as one edit |
+| Ctrl+F | Find text in the active document |
+| Enter / F3, Shift+Enter / Shift+F3 | While Find is open, go to the next or previous match |
+| Esc in Find | Close Find and return to the document |
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo in this tab, including after saving |
 | Ctrl+S | Save the active editor immediately, or retry a failed save |
 | Ctrl+R | After a save failure, ask before discarding local edits and reloading |
@@ -57,6 +60,20 @@ Each punctuation mark or emoji is a separate step. Combining marks stay with the
 
 The editor needs at least 32 columns and 4 rows. Dialogs need 6 rows. When the window is too small,
 Revi blocks editing and confirmation until you enlarge it. Ctrl+Q still exits a clean session.
+
+## Find in the active document
+
+Press Ctrl+F in an editor or a read-only text tab. Find uses the entire open document, including
+unsaved changes. It never saves or rereads the file. The tree and temporary Space preview have no Find field.
+
+A single-line selection fills the field. Type or paste one line with Ctrl+V. Use Left, Right, Home,
+End, Backspace and Delete to edit the query. Find treats punctuation and spaces literally, ignores case
+and counts non-overlapping matches. Changing the query starts at the original caret and wraps to the top.
+
+The counter shows the current match and total. Enter or F3 moves forward, Shift+Enter or Shift+F3
+moves backward. Both directions wrap. Esc leaves the caret at the start of the current match without
+selecting it. An empty query or no matches shows `0/0` and restores the original position and selection.
+Editing the query leaves the document's undo history intact.
 
 ## C# highlighting
 

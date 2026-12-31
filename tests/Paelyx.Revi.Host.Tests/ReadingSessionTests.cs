@@ -2993,6 +2993,332 @@ public sealed class ReadingSessionTests
             throw new InvalidOperationException();
     }
 
+    [Theory]
+    [InlineData("кот КОТ котик", "кот", 0, 4, 8)]
+    [InlineData("ab.*.*", ".*", 2, 4)]
+    [InlineData("     ", "  ", 0, 2)]
+    [InlineData("aaaaa", "aa", 0, 2)]
+    [InlineData("😄aA", "A", 2, 3)]
+    [InlineData("a", "")]
+    [InlineData("", "a")]
+    [InlineData("ab", "abc")]
+    public void Find_ReturnsNonOverlappingLiteralUtf16Offsets(string line, string query, params int[] columns)
+    {
+        var snapshot = new DocumentSnapshot(Guid.NewGuid(), 1, new([line]));
+
+        var matches = SearchMatches.Find(snapshot, query, default);
+
+        Assert.Equal(columns, matches.OnLine(0, 0).ToArray().Select(p => p.Column));
+    }
+
+    [Fact]
+    public void Find_HandlesMatchesAcrossScanBlocksAndCancellation()
+    {
+        var snapshot = new DocumentSnapshot(Guid.NewGuid(), 1, new([new string('x', 8191) + "abcABC"]));
+        var result = SearchMatches.Find(snapshot, "abc", default);
+        Assert.Equal(new TextPosition(0, 8191), result[0]);
+        Assert.Equal(new TextPosition(0, 8194), result[1]);
+        Assert.Throws<OperationCanceledException>(() => SearchMatches.Find(snapshot, "a", new(true)));
+    }
+
+    [Fact]
+    public async Task Search_WrapsAndRestartsEachQueryAtOriginalCaret()
+    {
+        var data = new Builder().WithFiles("a");
+        using var session = PrepareEditor(data, lines: ["кот КОТ котик"]);
+        session.MoveCaret(new(0, 4), false);
+        session.OpenSearch();
+        session.InsertSearchText("кот");
+        await FinishSearchAsync(session);
+        var search = session.Search!;
+        Assert.Equal((2, 3, 4), (search.Number, search.Count, session.Editor!.Caret.Column));
+        session.MoveMatch(true);
+        Assert.Equal((3, 8), (search.Number, session.Editor.Caret.Column));
+        session.MoveMatch(true);
+        Assert.Equal((1, 0), (search.Number, session.Editor.Caret.Column));
+        session.MoveMatch(false);
+        Assert.Equal((3, 8), (search.Number, session.Editor.Caret.Column));
+        session.InsertSearchText("и");
+        await FinishSearchAsync(session);
+        Assert.Equal((1, 1), (search.Number, search.Count));
+        Assert.False(session.MoveMatch(false));
+        session.DeleteSearchText(false);
+        await FinishSearchAsync(session);
+        Assert.Equal((2, 3, 4), (search.Number, search.Count, session.Editor.Caret.Column));
+    }
+
+    [Fact]
+    public async Task Search_UsesOneUnsavedPasteAndPreservesHistoryAndSaveDeadline()
+    {
+        var data = new Builder().WithFiles("a");
+        using var session = PrepareEditor(data);
+        session.Insert("newId" + new string('\n', 100) + "NEWID");
+        data.Advance(700);
+        session.OpenSearch();
+        session.InsertSearchText("newId");
+        await FinishSearchAsync(session);
+        Assert.Equal(2, session.Search!.Count);
+        session.MoveMatch(true);
+        Assert.Equal(new TextPosition(100, 0), session.Editor!.Caret);
+        session.MoveMatch(false);
+        session.CloseSearch();
+        Assert.Null(session.Editor.Selection);
+        Assert.Equal(default, session.Editor.Caret);
+        Assert.Equal(300, session.NextSaveDelay);
+        Assert.True(session.Undo());
+        session.OpenSearch();
+        session.InsertSearchText("newId");
+        await FinishSearchAsync(session);
+        Assert.Equal((0, 0), (session.Search!.Number, session.Search.Count));
+        session.CloseSearch();
+        Assert.True(session.Undo(redo: true));
+        session.OpenSearch();
+        session.InsertSearchText("newId");
+        await FinishSearchAsync(session);
+        Assert.Equal(2, session.Search!.Count);
+        Assert.Single(data.FileReads);
+        Assert.Empty(data.Writes);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(SaveError.WriteFailed)]
+    public async Task Search_UsesUnsavedDeletionDuringAndAfterWriteWithoutRescanning(SaveError? error)
+    {
+        var data = new Builder().WithFiles("a");
+        using var session = PrepareEditor(data, lines: ["aa aa aa"]);
+        session.Delete(true);
+        data.Advance(1000);
+        session.UpdateReads();
+        session.OpenSearch();
+        session.InsertSearchText("aa");
+        await FinishSearchAsync(session);
+        var result = session.Search!.Matches;
+        Assert.Equal(2, result!.Count);
+        session.MoveMatch(true);
+        data.FinishSave(0, error);
+        session.UpdateReads();
+        Assert.Equal(error, session.Editor!.SaveError);
+        Assert.Same(result, session.Search.Matches);
+        Assert.Equal(2, session.Search.Number);
+        Assert.Single(data.Writes);
+        Assert.Single(data.FileReads);
+        Assert.Null(session.PendingRead);
+    }
+
+    [Theory]
+    [InlineData("query", true)]
+    [InlineData("query", false)]
+    [InlineData("tabs", false)]
+    [InlineData("tabs", true)]
+    [InlineData("reopen", true)]
+    [InlineData("reopen", false)]
+    [InlineData("undo", false)]
+    [InlineData("undo", true)]
+    [InlineData("escape", false)]
+    [InlineData("escape", true)]
+    [InlineData("quit", true)]
+    [InlineData("quit", false)]
+    public void Search_RejectsLateCompletionEvenWhenQueryDocumentAndRevisionRepeat(string action, bool fail)
+    {
+        var data = new Builder().WithFiles("a", "b");
+        using var session = new ReadingSession(data.Root, data, settings: new(false)) { FindAsync = data.FindAsync };
+        session.UpdateReads();
+        data.FileReads[0].Source.SetResult(new FilePreview(["xx", "a a a"], Version: "original"));
+        session.UpdateReads();
+        session.OpenSelected();
+        var original = session.Editor!;
+        session.MoveCaret(new(1, 1), true, 5);
+        original.FollowCaret(1, 1, 1);
+        var view = original.CaptureView();
+        session.OpenSearch();
+        session.InsertSearchText("a");
+        var first = Assert.Single(data.Searches);
+        Assert.Same(first.Source.Task, session.PendingRead);
+        switch (action)
+        {
+            case "query":
+                session.InsertSearchText("b");
+                session.DeleteSearchText(false);
+                break;
+            case "tabs":
+                OpenNext(data, session);
+                session.SwitchTab(-1);
+                break;
+            case "reopen":
+                session.CloseActiveTab();
+                session.OpenSelected();
+                data.CompleteFileRead(1, "xx", "a a a");
+                session.UpdateReads();
+                Assert.NotSame(original, session.Editor);
+                break;
+            case "undo":
+                session.Insert("x");
+                Assert.Null(session.Search);
+                session.Undo();
+                break;
+            case "escape":
+                session.CloseSearch();
+                Assert.Equal(view, original.CaptureView());
+                break;
+            case "quit":
+                session.Quit();
+                break;
+        }
+
+        Assert.True(first.Token.IsCancellationRequested);
+        if (action != "query" && action != "quit")
+        {
+            Assert.Null(session.Search);
+            session.OpenSearch();
+            session.InsertSearchText("a");
+        }
+        var views = session.Tabs.Select(t => t.CaptureView()).ToArray();
+        var version = session.ContentVersion;
+        if (fail)
+            first.Source.SetException(new InvalidOperationException());
+        else
+            first.Source.SetResult(SearchMatches.Find(first.Snapshot, "a", default));
+        session.UpdateReads();
+        Assert.Equal(version, session.ContentVersion);
+        Assert.Equal(views, session.Tabs.Select(t => t.CaptureView()));
+        if (action == "quit")
+        {
+            Assert.Null(session.Search);
+            Assert.Null(session.PendingRead);
+            return;
+        }
+
+        Assert.True(session.Search!.Pending);
+        Assert.Null(session.Search.Matches);
+        Assert.False(session.Search.Failed);
+        Assert.Equal(2, data.Searches.Count);
+        var last = data.Searches[^1];
+        Assert.Equal("a", last.Query);
+        session.MoveMatch(true);
+        session.MoveMatch(true);
+        session.MoveMatch(false);
+        last.Source.SetResult(SearchMatches.Find(last.Snapshot, last.Query, default));
+        session.UpdateReads();
+        Assert.Equal(3, session.Search.Count);
+        Assert.Equal(action == "reopen" ? 2 : 3, session.Search.Number);
+        Assert.Null(session.PendingRead);
+        Assert.Equal(2, data.Searches.Count);
+    }
+
+    [Fact]
+    public void Search_CancelsRevealAndRestoresSelectionAndBothOffsetsAfterFailureAndClear()
+    {
+        var data = new Builder().WithFiles("a");
+        using var session = new ReadingSession(data.Root, data) { FindAsync = data.FindAsync };
+        session.UpdateReads();
+        data.CompleteFileRead(0, "aa", "xx x");
+        session.UpdateReads();
+        session.OpenSelected();
+        var tab = session.Editor!;
+        session.MoveCaret(new(1, 3), true, 8);
+        tab.FollowCaret(1, 2, 3);
+        var view = tab.CaptureView();
+        session.RevealActiveFile();
+        session.OpenSearch();
+        Assert.True(data.Checks.Single().Token.IsCancellationRequested);
+        Assert.Empty(session.Search!.Query);
+        session.InsertSearchText("a");
+        data.Searches[0].Source.SetResult(SearchMatches.Find(tab.Snapshot!.Value, "a", default));
+        session.UpdateReads();
+        tab.FollowCaret(1, 2, 0);
+        Assert.Null(tab.Selection);
+        session.InsertSearchText("b");
+        Assert.Null(session.Search.Current);
+        Assert.Equal(0, session.Search.Count);
+        data.Searches[1].Source.SetException(new InvalidOperationException());
+        session.UpdateReads();
+        Assert.True(session.Search.Failed);
+        Assert.Equal(view, tab.CaptureView());
+        session.DeleteSearchText(false);
+        data.Searches[2].Source.SetResult(SearchMatches.Find(tab.Snapshot!.Value, "a", default));
+        session.UpdateReads();
+        session.DeleteSearchText(false);
+        Assert.Equal(view, tab.CaptureView());
+        Assert.Null(session.PendingRead);
+    }
+
+    [Fact]
+    public void Search_CompletesAlongsideHighlightingAndIgnoresResultsAfterReload()
+    {
+        var data = new Builder().WithFiles("a.cs");
+        using var session = new ReadingSession(data.Root, data, data, new(false), highlighter: data) { FindAsync = data.FindAsync };
+        session.UpdateReads();
+        session.OpenSelected();
+        Assert.False(session.OpenSearch());
+        data.FileReads[0].Source.SetResult(new FilePreview(["int a;"], Version: "original"));
+        session.UpdateReads();
+        session.OpenSearch();
+        session.InsertSearchText("a");
+        session.HighlightVisibleLines(1);
+        var pending = session.PendingRead!;
+        var colors = new HighlightLines(0, [[new(0, 3, HighlightKind.Keyword)]]);
+        var first = data.Searches.Single();
+        data.Highlights.Single().Source.SetResult(colors);
+        first.Source.SetResult(SearchMatches.Find(first.Snapshot, first.Query, default));
+        Assert.True(pending.IsCompleted);
+        session.UpdateReads();
+        Assert.Same(colors, session.HighlightVisibleLines(1));
+        Assert.Equal(1, session.Search!.Count);
+        Assert.Null(session.PendingRead);
+
+        StartConflictedReload(data, session);
+        Assert.Null(session.Search);
+        session.OpenSearch();
+        session.InsertSearchText("local");
+        var late = data.Searches[^1];
+        data.FileReads[^1].Source.SetResult(new FilePreview(["external"], Version: "new"));
+        session.UpdateReads();
+        Assert.True(late.Token.IsCancellationRequested);
+        late.Source.SetResult(SearchMatches.Find(late.Snapshot, late.Query, default));
+        session.UpdateReads();
+        Assert.Null(session.Search);
+        Assert.Equal(default, session.Editor!.Caret);
+        Assert.Equal("external", session.Editor.Content!.Lines[0]);
+    }
+
+    [Fact]
+    public void Search_RedoAndDisposeCancelTheirOwnPendingWork()
+    {
+        var data = new Builder().WithFiles("a");
+        using var session = new ReadingSession(data.Root, data, settings: new(false)) { FindAsync = data.FindAsync };
+        session.UpdateReads();
+        data.FileReads[0].Source.SetResult(new FilePreview(["x"], Version: "original"));
+        session.UpdateReads();
+        session.OpenSelected();
+        session.Insert("new");
+        session.Undo();
+        session.OpenSearch();
+        session.InsertSearchText("x");
+        var first = data.Searches.Single();
+        session.Undo(redo: true);
+        Assert.True(first.Token.IsCancellationRequested);
+        Assert.Null(session.Search);
+        first.Source.SetException(new InvalidOperationException());
+        session.UpdateReads();
+        Assert.Equal(new TextPosition(0, 3), session.Editor!.Caret);
+        session.OpenSearch();
+        session.InsertSearchText("new");
+        session.Dispose();
+        Assert.True(data.Searches[^1].Token.IsCancellationRequested);
+        Assert.Null(session.PendingRead);
+        Assert.Null(session.Search);
+    }
+
+    private static async Task FinishSearchAsync(ReadingSession session)
+    {
+        while (session.Search!.Pending)
+        {
+            await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+            session.UpdateReads();
+        }
+    }
+
     private static void OpenNext(Builder data, ReadingSession session)
     {
         session.FocusTree();
@@ -3023,6 +3349,16 @@ public sealed class ReadingSessionTests
     private sealed class Builder : TimeProvider, IProjectReader, IFileWriter, ISyntaxHighlighter
     {
         private readonly CSharpHighlighter _highlighter = new();
+
+        public List<(DocumentSnapshot Snapshot, string Query, CancellationToken Token, TaskCompletionSource<SearchMatches> Source)>
+            Searches { get; } = [];
+
+        public Task<SearchMatches> FindAsync(DocumentSnapshot snapshot, string query, CancellationToken token)
+        {
+            var source = new TaskCompletionSource<SearchMatches>();
+            Searches.Add((snapshot, query, token, source));
+            return source.Task;
+        }
 
         public HighlightLines? TryEdit(HighlightLines colors, DocumentChange change, string updatedLine) =>
             _highlighter.TryEdit(colors, change, updatedLine);
