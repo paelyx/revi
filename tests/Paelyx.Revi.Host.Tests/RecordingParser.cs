@@ -1,10 +1,11 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Text;
+using Paelyx.Revi.Highlighting;
 
 namespace Paelyx.Revi.Host.Tests;
 
-internal sealed class RecordingParser(bool paused = false) : IDisposable
+internal sealed class RecordingParser(bool paused = false) : CSharpHighlighter.IParser, IDisposable
 {
     private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ManualResetEventSlim _resume = new(!paused);

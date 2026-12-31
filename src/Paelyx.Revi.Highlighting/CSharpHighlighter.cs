@@ -16,12 +16,24 @@ public sealed class CSharpHighlighter : ISyntaxHighlighter
         public ParsedDocument? Document { get; set; }
     }
 
+    // Binding a delegate with Roslyn types at startup loads CodeAnalysis even for plain text.
+    internal interface IParser
+    {
+        SyntaxTree Parse(SourceText text, CancellationToken token);
+    }
+
+    private sealed class RoslynParser : IParser
+    {
+        public SyntaxTree Parse(SourceText text, CancellationToken token) =>
+            CSharpSyntaxTree.ParseText(text, cancellationToken: token);
+    }
+
     private Cache? _cache;
-    private readonly Func<SourceText, CancellationToken, SyntaxTree>? _parse;
+    private readonly IParser _parser;
 
-    public CSharpHighlighter() { }
+    public CSharpHighlighter() : this(new RoslynParser()) { }
 
-    internal CSharpHighlighter(Func<SourceText, CancellationToken, SyntaxTree> parse) => _parse = parse;
+    internal CSharpHighlighter(IParser parser) => _parser = parser;
 
     public void Release(Guid documentId)
     {
@@ -65,15 +77,13 @@ public sealed class CSharpHighlighter : ISyntaxHighlighter
         }
 
         var text = SourceText.From(source.ToString());
-        var tree = _parse is null ? CSharpSyntaxTree.ParseText(text, cancellationToken: token) : _parse(text, token);
-        return new(snapshot.DocumentId, snapshot.Revision, tree, file.Lines.Count);
+        return new(snapshot.Revision, _parser.Parse(text, token), file.Lines.Count);
     }
 
-    private sealed class ParsedDocument(Guid id, long revision, SyntaxTree tree, int lineCount)
+    private sealed class ParsedDocument(long revision, SyntaxTree tree, int lineCount)
     {
         private readonly SourceLines _lines = new(tree.GetText(), lineCount);
         private HighlightLines? _cached;
-        public Guid Id => id;
         public long Revision => revision;
 
         public ParsedDocument? TryApply(ImmutableArray<DocumentChange> changes, long target, CancellationToken token)
@@ -100,7 +110,7 @@ public sealed class CSharpHighlighter : ISyntaxHighlighter
                 current = change.After;
             }
 
-            return current == target ? new(id, current, tree.WithChangedText(lines.Text), lines.Count) : null;
+            return current == target ? new(current, tree.WithChangedText(lines.Text), lines.Count) : null;
         }
 
         public HighlightLines GetLines(int first, int count, CancellationToken token)

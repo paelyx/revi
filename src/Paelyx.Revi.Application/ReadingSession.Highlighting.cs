@@ -32,11 +32,22 @@ public sealed partial class ReadingSession
         _insertedLength += change.Inserted.Length;
         _changes.Add(change);
 
-        if (_colored == (tab.DocumentId, change.Before) && _colors is not null && change.LineDelta == 0
-            && _highlighter.TryEdit(_colors, change, tab.Content!.Lines[change.Start.Line]) is { } updated)
+        if (_colored != (tab.DocumentId, change.Before) || _colors is null || change.LineDelta != 0)
+            return;
+
+        var line = tab.Content!.Lines[change.Start.Line];
+        try
         {
-            _colored = (tab.DocumentId, change.After);
-            _colors = updated;
+            if (_highlighter.TryEdit(_colors, change, line) is { } updated)
+            {
+                _colored = (tab.DocumentId, change.After);
+                _colors = updated;
+            }
+        }
+        catch (Exception)
+        {
+            // Let the next frame request background highlighting without interrupting the edit.
+            _colors = null;
         }
     }
 

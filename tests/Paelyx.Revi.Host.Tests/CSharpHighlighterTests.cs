@@ -14,6 +14,10 @@ public sealed class CSharpHighlighterTests
     [InlineData("@nameof(x);", "@nameof", HighlightKind.Method)]
     [InlineData("obj.nameof(x);", "nameof", HighlightKind.Method)]
     [InlineData("nameof(x, y);", "nameof", HighlightKind.Method)]
+    [InlineData("int z = nameof(n: 1);", "nameof", HighlightKind.Method)]
+    [InlineData("nameof(ref x);", "nameof", HighlightKind.Method)]
+    [InlineData("nameof(out x);", "nameof", HighlightKind.Method)]
+    [InlineData("nameof(in x);", "nameof", HighlightKind.Method)]
     [InlineData("var local = 1;", "local", HighlightKind.Local)]
     [InlineData("int var = 1;", "var", HighlightKind.Local)]
     [InlineData("class C { int Count { get; set; } }", "Count", HighlightKind.Member)]
@@ -54,7 +58,7 @@ public sealed class CSharpHighlighterTests
         var data = new Builder().WithLines(open, "int", "void", close, "return;", "");
         var request = data.Prepare() with { FirstLine = 1, LineCount = 2 };
         using var parser = new RecordingParser();
-        var highlighter = new CSharpHighlighter(parser.Parse);
+        var highlighter = new CSharpHighlighter(parser);
         var first = await highlighter.HighlightAsync(request, default);
         var second = await highlighter.HighlightAsync(request with { FirstLine = 2, LineCount = 4 }, default);
 
@@ -86,7 +90,7 @@ public sealed class CSharpHighlighterTests
         var data = new Builder().WithLines("// first", "int n = 2;", "return;", "");
         var original = data.Prepare();
         using var parser = new RecordingParser();
-        var highlighter = new CSharpHighlighter(parser.Parse);
+        var highlighter = new CSharpHighlighter(parser);
         await highlighter.HighlightAsync(original, default);
         var edited = original with
         {
@@ -149,6 +153,25 @@ public sealed class CSharpHighlighterTests
     }
 
     [Theory]
+    [InlineData("\"s\"u();")]
+    [InlineData("\"s\"U();")]
+    public async Task Edit_Utf8SuffixRequiresParsingAndMatchesFreshLiteral(string line)
+    {
+        var request = new Builder().WithLines(line).Prepare();
+        var highlighter = new CSharpHighlighter();
+        var original = await highlighter.HighlightAsync(request, default);
+        var change = new DocumentChange(1, 2, new(0, 4), new(0, 4), "8", 0);
+        var text = line.Insert(4, "8");
+        var edited = request with { Snapshot = new(request.Snapshot.DocumentId, 2, new([text])), Changes = [change] };
+
+        Assert.Null(highlighter.TryEdit(original, change, text));
+        var actual = await highlighter.HighlightAsync(edited, default);
+        var fresh = await new CSharpHighlighter().HighlightAsync(edited, default);
+        Assert.Equal(new HighlightSpan(0, 5, HighlightKind.StringLiteral), Assert.Single(fresh[0]));
+        Assert.Equal(fresh[0].ToArray(), actual[0].ToArray());
+    }
+
+    [Theory]
     [InlineData("int clas = 0;", 8, "s")]
     [InlineData("int item = 1;", 6, "/*")]
     [InlineData("int item = 1;", 12, "e")]
@@ -169,7 +192,7 @@ public sealed class CSharpHighlighterTests
     {
         var request = new Builder().WithLines("int x;").Prepare();
         using var parser = new RecordingParser(paused: true);
-        var highlighter = new CSharpHighlighter(parser.Parse);
+        var highlighter = new CSharpHighlighter(parser);
         var pending = highlighter.HighlightAsync(request, default);
         await parser.WaitForStartAsync();
         highlighter.Release(request.Snapshot.DocumentId);

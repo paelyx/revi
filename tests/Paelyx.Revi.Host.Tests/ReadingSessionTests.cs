@@ -2822,7 +2822,7 @@ public sealed class ReadingSessionTests
         using var parser = new RecordingParser(paused: true);
         var data = new Builder().WithFiles("A.cs");
         using var session = PrepareEditor(data, lines: Enumerable.Repeat("int x;", 100).ToArray(),
-            highlighter: new CSharpHighlighter(parser.Parse));
+            highlighter: new CSharpHighlighter(parser));
         session.HighlightVisibleLines(2);
         await parser.WaitForStartAsync();
         foreach (var delta in new[] { 20, 50, -10 })
@@ -2848,7 +2848,7 @@ public sealed class ReadingSessionTests
     public async Task Highlights_ClosingDuringParseCancelsWorkBeforeOpeningTextFile()
     {
         using var parser = new RecordingParser(paused: true);
-        var highlighter = new CSharpHighlighter(parser.Parse);
+        var highlighter = new CSharpHighlighter(parser);
         var data = new Builder().WithFiles("A.cs", "B.txt");
         using var session = PrepareEditor(data, lines: ["int x;"], highlighter: highlighter);
         session.HighlightVisibleLines(2);
@@ -2870,7 +2870,7 @@ public sealed class ReadingSessionTests
     public async Task Highlights_ClosingOrDismissingUnopenedPreviewReleasesTheCachedTree(bool open)
     {
         using var parser = new RecordingParser();
-        var highlighter = new CSharpHighlighter(parser.Parse);
+        var highlighter = new CSharpHighlighter(parser);
         var data = new Builder().WithFiles("A.txt", "B.cs");
         using var session = PrepareEditor(data, highlighter: highlighter);
         session.FocusTree();
@@ -2946,6 +2946,45 @@ public sealed class ReadingSessionTests
         session.UpdateReads();
         Assert.False(session.ActiveTab!.IsModified);
         Assert.Equal("//int x;", session.DisplayedContent!.Lines[0]);
+    }
+
+    [Fact]
+    public void Highlights_FailedQuickEditFallsBackToParsingAndPreservesAutoSaveAndManualSave()
+    {
+        var data = new Builder().WithFiles("A.cs");
+        using var session = PrepareEditor(data, lines: ["int item;"], highlighter: new ThrowingEditHighlighter(data));
+        session.HighlightVisibleLines(1);
+        data.Highlights[0].Source.SetResult(new(0, [[new(4, 8, HighlightKind.Local)]]));
+        session.UpdateReads();
+        session.MoveCaret(new(0, 8), false);
+
+        Assert.True(session.Insert("x"));
+        Assert.Equal(session.Settings.AutoSaveDelayMs, session.NextSaveDelay);
+        Assert.Null(session.HighlightVisibleLines(1));
+        var updated = new HighlightLines(0, [[new(4, 9, HighlightKind.Local)]]);
+        data.Highlights[1].Source.SetResult(updated);
+        data.Advance(session.Settings.AutoSaveDelayMs);
+        session.UpdateReads();
+        Assert.Same(updated, session.HighlightVisibleLines(1));
+        Assert.Equal("int itemx;", Assert.Single(data.Writes).Content.Lines[0]);
+        data.FinishSave(0);
+        session.UpdateReads();
+
+        Assert.True(session.Insert("y"));
+        Assert.True(session.SaveActive());
+        Assert.Equal("int itemxy;", data.Writes[1].Content.Lines[0]);
+        data.FinishSave(1);
+        session.UpdateReads();
+        Assert.False(session.ActiveTab!.IsModified);
+    }
+
+    private sealed class ThrowingEditHighlighter(Builder data) : ISyntaxHighlighter
+    {
+        public Task<HighlightLines> HighlightAsync(HighlightRequest request, CancellationToken token) =>
+            data.HighlightAsync(request, token);
+
+        public HighlightLines? TryEdit(HighlightLines colors, DocumentChange change, string updatedLine) =>
+            throw new InvalidOperationException();
     }
 
     private sealed class ThrowingHighlighter : ISyntaxHighlighter

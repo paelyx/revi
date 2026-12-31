@@ -61,6 +61,9 @@ internal sealed class TokenRanges(TextSpan[] lines, CancellationToken cancellati
         if (span.Kind is not (HighlightKind.Local or HighlightKind.Member or HighlightKind.Method)
             || !char.IsAsciiLetter(text[0]))
             return false;
+        // The lexer can absorb a UTF-8 suffix into the preceding string literal.
+        if (span.Start > 0 && line[span.Start - 1] == '"' && text is ['u' or 'U', '8', ..])
+            return false;
         foreach (var ch in text)
             if (!char.IsAsciiLetterOrDigit(ch) && ch != '_')
                 return false;
@@ -170,7 +173,9 @@ internal sealed class TokenRanges(TextSpan[] lines, CancellationToken cancellati
                 };
                 if (target.Parent is InvocationExpressionSyntax invocation && invocation.Expression == target)
                 {
-                    if (target is IdentifierNameSyntax && token.Text == "nameof" && invocation.ArgumentList.Arguments.Count == 1)
+                    if (target is IdentifierNameSyntax && token.Text == "nameof"
+                        && invocation.ArgumentList.Arguments is [{ NameColon: null } argument]
+                        && argument.RefKindKeyword.IsKind(SyntaxKind.None))
                         return null;
                     return HighlightKind.Method;
                 }
