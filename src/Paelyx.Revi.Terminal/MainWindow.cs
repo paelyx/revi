@@ -29,6 +29,7 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
     private bool _wasDialog;
     private IReadOnlyList<DocumentTab>? _shownClosePrompt;
     private bool _showingNotice;
+    private int _statusSlotWidth;
     private long _renderedTreeVersion = -1;
     private long _renderedContentVersion = -1;
 
@@ -55,6 +56,7 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             _renderedTreeVersion = -1;
             _renderedContentVersion = -1;
             _editorRows = [];
+            _statusSlotWidth = 0;
             _frame.Clear();
         }
 
@@ -165,6 +167,8 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             ConsoleKey.Escape => session.EscapeTree(),
             ConsoleKey.PageUp => session.MoveSelectionBy(-Rows),
             ConsoleKey.PageDown => session.MoveSelectionBy(Rows),
+            ConsoleKey.Home => session.MoveSelectionBy(session.SelectedIndex < 0 ? 1 : -session.SelectedIndex),
+            ConsoleKey.End => session.MoveSelectionBy(session.SelectedIndex < 0 ? -1 : session.TreeRows.Count - 1 - session.SelectedIndex),
             _ => false
         };
     }
@@ -702,13 +706,18 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             _showingNotice = notice is not null;
             if (_showingNotice)
             {
-                _frame.ForgetStatusHints(y);
+                _frame.Forget(width - _statusSlotWidth - 1, y);
                 return;
             }
         }
-        var (hints, hintsSlotWidth) = SelectStatusHints(innerWidth);
-        if (session.Focus == SessionFocus.Changes)
-            hints = ChangesHints(hintsSlotWidth);
+        var (hints, hintsSlotWidth) = session.Focus == SessionFocus.Changes
+            ? ChangesHints(innerWidth) : SelectStatusHints(innerWidth);
+        if (_statusSlotWidth != hintsSlotWidth)
+        {
+            _frame.Write(1, y, innerWidth, "");
+            _frame.Forget(width - _statusSlotWidth - 1, y);
+            _statusSlotWidth = hintsSlotWidth;
+        }
         if (session.Search is not null)
             hints = hintsSlotWidth >= 50 ? "Enter/F3 Next   Shift+F3 Previous   Esc Close" :
                 hintsSlotWidth >= 18 ? "F3 Next  Esc Close" : "Esc Close";

@@ -6,8 +6,8 @@ internal sealed class ControlledGit : IGitStatusReader
 {
     private readonly List<TaskCompletionSource<GitStatus>> _reads = [];
 
-    public event Action? Changed;
-    public void Signal() => Changed?.Invoke();
+    public event Action<GitSignalKind>? Changed;
+    public void Signal(GitSignalKind kind = GitSignalKind.Content) => Changed?.Invoke(kind);
     public int Count => _reads.Count;
     public CancellationToken LastToken { get; private set; }
 

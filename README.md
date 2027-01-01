@@ -41,7 +41,7 @@ Pass a subdirectory or a file to open it directly.
 | Alt+X | Close the other unpinned tabs. Both close commands are disabled during preview |
 | Esc | Dismiss any preview in the tree and return focus to the active document |
 | PgUp / PgDn | Move one page in the file tree or Git Changes, or scroll the document by one page |
-| Home / End | Move to the start or end of the line |
+| Home / End | Jump to the top or bottom of the tree or Git Changes, or to the start or end of the current line in the editor |
 | Shift + arrows, Home, End or paging keys | Extend or shrink a selection |
 | Enter / Tab | Insert a line break or a tab in the editor |
 | Backspace / Delete | Remove the selection or one grapheme before / after the caret. At line boundaries join lines |
@@ -55,7 +55,7 @@ Pass a subdirectory or a file to open it directly.
 | Alt+E | Go to the file whose save error blocked closing or quitting |
 | Ctrl+Q | Close all tabs, including pinned tabs, and return to the shell |
 
-Opening a file from a preview reuses its snapshot. Space on an open file shows the current text,
+Enter in the tree reuses a ready preview of the selected file. Space on an open file shows the current text,
 including local edits. Esc returns to the editor with its own selection, scroll position and history.
 
 Word movement keeps letters, digits and underscores together, including `user_id2` and `camelCase`.
@@ -157,7 +157,8 @@ Both lists remember their selection, scroll position and expanded groups.
 
 Use ↑ and ↓ to move, or PgUp and PgDn to move by a page of visible rows, including group headings.
 Press ← to reach a group heading or collapse it. Press → to expand a group
-or enter its first row. F4 opens the working file, including unsaved edits in an existing tab.
+or enter its first row. Home and End reach the top and bottom of the entire list, skipping collapsed contents.
+F4 focuses an existing tab with its unsaved edits or reads the file from disk, even if a preview is open.
 Deleted files stay in the list and cannot be recreated with F4. Space leaves the list and any
 tree preview unchanged. Esc returns to the previous context.
 
@@ -168,7 +169,8 @@ Ignored paths appear dim in the tree and stay out of the list. A separate `*` ma
 on a listed file. Edits in memory alone never add a row.
 
 Revi reads status with optional Git locks disabled. It refreshes on entry, successful saves and
-external changes to files, the index or the branch. A failed refresh marks the previous result stale.
+external changes to files, the index or the branch. During continuous writes, `Updating` indicates
+that another refresh is pending. A failed refresh marks the previous result stale.
 Without Git or outside a repository, the panel explains why status is unavailable. You can still
 browse, edit and save files.
 

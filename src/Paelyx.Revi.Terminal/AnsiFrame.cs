@@ -61,12 +61,7 @@ internal sealed class AnsiFrame
 
     private (int X, int Y)? _cursor;
 
-    public void ForgetStatusHints(int y)
-    {
-        foreach (var key in _previous.Keys)
-            if (key.Y == y && key.X != 1)
-                _previous.Remove(key);
-    }
+    public void Forget(int x, int y) => _previous.Remove((x, y));
 
     public string Flush((int X, int Y)? cursor = null)
     {

@@ -3412,7 +3412,7 @@ public sealed class ReadingSessionTests
     {
         var data = new Builder();
         var git = new ControlledGit();
-        using var session = new ReadingSession(data.Root, data, git: git);
+        using var session = new ReadingSession(data.Root, data, clock: data, git: git);
         session.UpdateReads();
         git.Finish(data.Root, new("a", '.', 'M'), new("b", '.', 'M'));
         session.UpdateReads();
@@ -3442,6 +3442,54 @@ public sealed class ReadingSessionTests
         session.FocusChanges();
         session.Dispose();
         Assert.True(git.LastToken.IsCancellationRequested);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Git_ContinuousWrites_ShowProgressButDiscardOldContext(bool failure)
+    {
+        var data = new Builder();
+        var git = new ControlledGit();
+        using var session = new ReadingSession(data.Root, data, clock: data, git: git);
+        session.UpdateReads();
+        for (var i = 1; i <= 3; i++)
+        {
+            Assert.Equal(i, git.Count);
+            data.Advance(250);
+            git.Signal();
+            git.Finish(data.Root, new GitChange($"file-{i}", '.', 'M'));
+            session.UpdateReads();
+            if (i == 1)
+                Assert.Equal(GitState.Loading, session.Changes.State);
+            else
+            {
+                Assert.Equal(GitState.Ready, session.Changes.State);
+                Assert.True(session.Changes.IsRefreshing);
+                Assert.Equal($"file-{i}", session.Changes.Selected!.Change.Path);
+            }
+            await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+            session.UpdateReads();
+        }
+
+        git.Signal(GitSignalKind.Context);
+        git.Signal();
+        data.Advance(1000);
+        if (failure)
+            git.Fail();
+        else
+            git.Finish(data.Root, new GitChange("wrong", '.', 'M'));
+        session.UpdateReads();
+        Assert.Equal(GitState.Ready, session.Changes.State);
+        Assert.Equal("file-3", session.Changes.Selected!.Change.Path);
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        session.UpdateReads();
+        Assert.Equal(5, git.Count);
+        git.Finish(data.Root, new GitChange("latest", '.', 'M'));
+        session.UpdateReads();
+        Assert.False(session.Changes.IsRefreshing);
+        Assert.Equal("latest", session.Changes.Selected!.Change.Path);
+        Assert.Null(session.PendingRead);
     }
 
     [Theory]

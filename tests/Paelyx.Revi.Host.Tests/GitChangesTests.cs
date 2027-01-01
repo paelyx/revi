@@ -54,6 +54,15 @@ public sealed class GitChangesTests
     }
 
     [Fact]
+    public void Parse_PreservesDistinctPathsInCaseSensitiveDirectories()
+    {
+        var snapshot = Porcelain.Parse("repo", 1, Headers + "1 .M N... a b c d e Src/a.txt\0? src/a.txt\0").Snapshot!;
+        Assert.Equal(2, snapshot.Count);
+        Assert.Equal('M', snapshot.Marker(Path.Combine("repo", "Src", "a.txt")));
+        Assert.Equal('?', snapshot.Marker(Path.Combine("repo", "src", "a.txt")));
+    }
+
+    [Fact]
     public void Apply_TracksMovedFileAndKeepsCollapsedGroups()
     {
         var list = new GitChanges();

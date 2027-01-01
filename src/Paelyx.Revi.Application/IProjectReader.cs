@@ -2,6 +2,8 @@ namespace Paelyx.Revi.Application;
 
 public interface IProjectReader
 {
+    Task<DirectoryListing> ReadRootAsync(string startPath, CancellationToken token) => ReadDirectoryAsync(startPath, token);
+
     Task<DirectoryListing> ReadDirectoryAsync(string startPath, CancellationToken token);
 
     Task<ReadError?> CheckFileAsync(string path, CancellationToken token);

@@ -8,6 +8,7 @@ public sealed class GitChanges
     public GitState State { get; private set; } = GitState.Loading;
     public GitSnapshot? Snapshot { get; private set; }
     public bool IsStale => State == GitState.Failed && Snapshot is not null;
+    public bool IsRefreshing { get; private set; }
     public int SelectedIndex { get; private set; } = -1;
     public int RowCount { get; private set; }
     public GitFile? Selected => SelectedIndex < 0 ? null : Row(SelectedIndex).File;
@@ -32,9 +33,10 @@ public sealed class GitChanges
         throw new ArgumentOutOfRangeException(nameof(index));
     }
 
-    internal void Apply(GitStatus status)
+    internal void Apply(GitStatus status, bool refreshing = false)
     {
         State = status.State;
+        IsRefreshing = refreshing && status.Snapshot is not null;
         if (State == GitState.Failed)
             return;
 

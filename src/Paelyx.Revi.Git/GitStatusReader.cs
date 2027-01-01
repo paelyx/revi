@@ -13,7 +13,7 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
     private volatile Repository? _repository;
     private bool _disposed;
 
-    public event Action? Changed;
+    public event Action<GitSignalKind>? Changed;
 
     public Task<GitStatus> ReadAsync(string projectRoot, long generation, CancellationToken token) =>
         Task.Run(() => ReadStatusAsync(projectRoot, generation, token), token);
@@ -71,6 +71,8 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8
         };
+        foreach (var key in RepositoryEnvironment)
+            info.Environment.Remove(key);
         info.Environment["LC_ALL"] = "C";
         info.Environment["GIT_TERMINAL_PROMPT"] = "0";
         info.ArgumentList.Add("--no-optional-locks");
@@ -97,6 +99,12 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
         return (process.ExitCode, output.Result, error.Result);
     }
 
+    private static readonly string[] RepositoryEnvironment =
+    [
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "GIT_PREFIX", "GIT_NAMESPACE"
+    ];
+
     private void Watch(Repository repo, CancellationToken token)
     {
         lock (_gate)
@@ -106,14 +114,19 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
             StopWatching();
 
             var metadata = Path.Combine(repo.Root, ".git");
+            var boundaries = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { metadata };
+            for (var dir = repo.Directory; dir is not null && !dir.Equals(repo.Root, StringComparison.OrdinalIgnoreCase);
+                dir = Path.GetDirectoryName(dir))
+                boundaries.Add(Path.Combine(dir, ".git"));
             var git = metadata + Path.DirectorySeparatorChar;
             var rootPrefix = Path.EndsInDirectorySeparator(repo.Root) ? repo.Root : repo.Root + Path.DirectorySeparatorChar;
             var refs = Path.Combine(repo.Common, "refs") + Path.DirectorySeparatorChar;
             var packed = Path.Combine(repo.Common, "packed-refs");
             var exclude = Path.Combine(repo.Common, "info", "exclude");
-            bool Matters(string path) =>
-                path.Equals(repo.Index, StringComparison.OrdinalIgnoreCase) || path.Equals(repo.Head, StringComparison.OrdinalIgnoreCase)
-                || path.StartsWith(refs, StringComparison.OrdinalIgnoreCase) || path.Equals(packed, StringComparison.OrdinalIgnoreCase)
+            bool BranchChanged(string path) => path.Equals(repo.Head, StringComparison.OrdinalIgnoreCase)
+                || path.StartsWith(refs, StringComparison.OrdinalIgnoreCase) || path.Equals(packed, StringComparison.OrdinalIgnoreCase);
+            bool ContentChanged(string path) =>
+                path.Equals(repo.Index, StringComparison.OrdinalIgnoreCase)
                 || path.Equals(exclude, StringComparison.OrdinalIgnoreCase)
                 || (path.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)
                     && !path.StartsWith(git, StringComparison.OrdinalIgnoreCase));
@@ -139,7 +152,7 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
                 watcher.Error += (_, _) =>
                 {
                     _repository = null;
-                    Changed?.Invoke();
+                    Changed?.Invoke(GitSignalKind.Context);
                 };
                 watcher.EnableRaisingEvents = true;
             }
@@ -147,11 +160,18 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
 
             void OnChange(object sender, FileSystemEventArgs args)
             {
-                if (args.FullPath.Equals(metadata, StringComparison.OrdinalIgnoreCase)
-                    || (args is RenamedEventArgs moved && moved.OldFullPath.Equals(metadata, StringComparison.OrdinalIgnoreCase)))
+                var path = args.FullPath;
+                var old = (args as RenamedEventArgs)?.OldFullPath;
+                if ((boundaries.Contains(path) && (args.ChangeType != WatcherChangeTypes.Changed || !Directory.Exists(path)))
+                    || (old is not null && boundaries.Contains(old)))
+                {
                     _repository = null;
-                if (Matters(args.FullPath) || (args is RenamedEventArgs rename && Matters(rename.OldFullPath)))
-                    Changed?.Invoke();
+                    Changed?.Invoke(GitSignalKind.Context);
+                }
+                else if (BranchChanged(path) || (old is not null && BranchChanged(old)))
+                    Changed?.Invoke(GitSignalKind.Context);
+                else if (ContentChanged(path) || (old is not null && ContentChanged(old)))
+                    Changed?.Invoke(GitSignalKind.Content);
             }
         }
     }

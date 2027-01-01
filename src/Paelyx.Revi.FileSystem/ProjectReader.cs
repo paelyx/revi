@@ -11,8 +11,11 @@ public sealed class ProjectReader : IProjectReader
     private static readonly UTF32Encoding Utf32Le = new(false, false, true);
     private static readonly UTF32Encoding Utf32Be = new(true, false, true);
 
+    public Task<DirectoryListing> ReadRootAsync(string startPath, CancellationToken token) =>
+        Task.Run(() => ReadDirectory(startPath, resolveRoot: true, token), token);
+
     public Task<DirectoryListing> ReadDirectoryAsync(string startPath, CancellationToken token) =>
-        Task.Run(() => ReadDirectory(startPath, token), token);
+        Task.Run(() => ReadDirectory(startPath, resolveRoot: false, token), token);
 
     public Task<FilePreview> ReadFileAsync(string path, CancellationToken token) =>
         Task.Run(() => ReadFile(path, token), token);
@@ -34,13 +37,15 @@ public sealed class ProjectReader : IProjectReader
             }
         }, token);
 
-    private static DirectoryListing ReadDirectory(string startPath, CancellationToken token)
+    private static DirectoryListing ReadDirectory(string startPath, bool resolveRoot, CancellationToken token)
     {
         try
         {
             var path = Path.GetFullPath(startPath);
             var isDirectory = (File.GetAttributes(path) & FileAttributes.Directory) != 0;
             var root = isDirectory ? Path.TrimEndingDirectorySeparator(path) : Path.GetDirectoryName(path)!;
+            if (resolveRoot && OperatingSystem.IsWindows())
+                root = MatchDirectoryCase(root, token);
             var entries = new List<ProjectEntry>();
             foreach (var item in new DirectoryInfo(root).EnumerateFileSystemInfos())
             {
@@ -58,6 +63,37 @@ public sealed class ProjectReader : IProjectReader
         {
             return new(startPath, [], Error: error);
         }
+    }
+
+    // Use the spelling on disk for the shared prefix of tree, tab and Git paths.
+    // Keep junctions intact and prefer exact matches in case-sensitive directories.
+    private static string MatchDirectoryCase(string path, CancellationToken token)
+    {
+        var root = Path.GetPathRoot(path)!;
+        if (root.Length == 3 && root[1] == ':')
+            root = root.ToUpperInvariant();
+        foreach (var name in path[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            token.ThrowIfCancellationRequested();
+            var requested = Path.Combine(root, name);
+            var next = requested;
+            try
+            {
+                foreach (var match in Directory.EnumerateDirectories(root, name))
+                {
+                    if (match.Equals(requested, StringComparison.OrdinalIgnoreCase))
+                        next = match;
+                    if (match == requested)
+                        break;
+                }
+            }
+            catch (Exception ex) when (MapError(ex) is not null)
+            {
+                // A traversable parent may not grant directory listing access.
+            }
+            root = next;
+        }
+        return root;
     }
 
     private static FilePreview ReadFile(string path, CancellationToken token)

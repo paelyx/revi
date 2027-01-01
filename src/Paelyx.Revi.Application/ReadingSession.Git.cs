@@ -9,6 +9,9 @@ public sealed partial class ReadingSession
     private Task? _gitDelay;
     private long _nextBackgroundRead;
     private bool _gitRepeat;
+    private long _gitContext;
+    private long _readContext;
+    private long? _refreshStarted;
     private long _gitGeneration;
     private OpenCheck? _openCheck;
     private (SessionFocus Focus, bool Changes) _returnTo;
@@ -23,7 +26,12 @@ public sealed partial class ReadingSession
     public bool IsModified(string path) => FindTab(path)?.IsModified == true;
 
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private void SignalGit() => Volatile.Read(ref _gitSignal).TrySetResult();
+    private void SignalGit(GitSignalKind kind)
+    {
+        if (kind == GitSignalKind.Context)
+            Interlocked.Increment(ref _gitContext);
+        Volatile.Read(ref _gitSignal).TrySetResult();
+    }
 
     private void RefreshGit(bool delayed = false)
     {
@@ -48,6 +56,8 @@ public sealed partial class ReadingSession
         if (_gitDelay is not null)
             _nextBackgroundRead = Environment.TickCount64 + 350;
         _gitDelay = null;
+        _readContext = Volatile.Read(ref _gitContext);
+        _refreshStarted ??= _clock.GetTimestamp();
         _gitRead = _git.ReadAsync(Root, ++_gitGeneration, _gitLifetime.Token);
     }
 
@@ -67,19 +77,30 @@ public sealed partial class ReadingSession
         _pendingDirty = true;
         if (read.IsFaulted)
             _ = read.Exception;
-        if (_gitRepeat)
+        var contextChanged = _readContext != Volatile.Read(ref _gitContext);
+        var repeat = _gitRepeat || contextChanged;
+        if (repeat)
         {
             _gitRepeat = false;
             RefreshGit(delayed: true);
-            return false;
+            // Debounce short bursts, but publish progress during sustained writes.
+            if (contextChanged)
+            {
+                _refreshStarted = null;
+                return false;
+            }
+            if (_clock.GetElapsedTime(_refreshStarted!.Value).TotalMilliseconds < 500)
+                return false;
         }
+        else
+            _refreshStarted = null;
 
         var status = read.IsCompletedSuccessfully ? read.Result : new GitStatus(GitState.Failed);
         if (status.Snapshot is { } snapshot && snapshot.Generation != _gitGeneration)
             return false;
 
         var old = Changes.Selected?.FullPath;
-        Changes.Apply(status);
+        Changes.Apply(status, repeat);
         if (Changes.Selected?.FullPath != old)
             CancelOpen();
         TreeVersion++;
@@ -167,7 +188,7 @@ public sealed partial class ReadingSession
             TreeVersion++;
             return true;
         }
-        return OpenDocument(Path.GetFileName(check.Path), check.Path, Path.GetRelativePath(Root, check.Path));
+        return OpenDocument(Path.GetFileName(check.Path), check.Path, Path.GetRelativePath(Root, check.Path), reusePreview: null);
     }
 
     private void CancelOpen()

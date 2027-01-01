@@ -14,6 +14,8 @@ internal sealed partial class MainWindow
         ConsoleKey.DownArrow => session.MoveChange(1),
         ConsoleKey.PageUp => session.MoveChange(-ChangesPageSize),
         ConsoleKey.PageDown => session.MoveChange(ChangesPageSize),
+        ConsoleKey.Home => session.MoveChange(-session.Changes.SelectedIndex),
+        ConsoleKey.End => session.MoveChange(session.Changes.RowCount - 1 - session.Changes.SelectedIndex),
         ConsoleKey.LeftArrow => session.NavigateChange(false),
         ConsoleKey.RightArrow => session.NavigateChange(true),
         ConsoleKey.F4 => session.OpenChange(),
@@ -31,16 +33,26 @@ internal sealed partial class MainWindow
         return list.SelectedIndex < 0 ? ChangesMessage() : GroupName(list.Row(list.SelectedIndex).Group);
     }
 
-    private string ChangesHints(int width)
+    private (string Hints, int SlotWidth) ChangesHints(int innerWidth)
     {
+        const string back = "Esc Back";
+        const string navigation = "Alt+1 Tree   " + back;
+        const string move = "↑↓ Move   ";
+        const string edit = "F4 Edit   ";
+        const string collapse = "← Collapse   ";
+        const string expand = "→ Expand   ";
+        // Grow both slots together so adding a hint never shortens the visible path.
+        var width = Math.Min((move + collapse + navigation).Length, (innerWidth - 2) / 2);
         var list = session.Changes;
-        var action = list.SelectedIndex < 0 ? "" : list.Selected is not null ? "F4 Edit" :
-            list.Expanded(list.Row(list.SelectedIndex).Group) ? "← Collapse" : "→ Expand";
-        var hints = action.Length == 0 ? "Alt+1 Tree   Esc Back" : $"↑↓ Move   {action}   Alt+1 Tree   Esc Back";
-        if (hints.Length <= width)
-            return hints;
-        var shortHints = action + "   Esc Back";
-        return action.Length != 0 && shortHints.Length <= width ? shortHints : "Esc Back";
+        if (width < (collapse + back).Length)
+            return (back, width);
+        if (list.SelectedIndex < 0)
+            return (navigation, width);
+        var (group, file) = list.Row(list.SelectedIndex);
+        var action = file is not null ? edit : list.Expanded(group) ? collapse : expand;
+        var prefix = width >= (move + collapse + navigation).Length ? move : "";
+        var suffix = width >= (collapse + navigation).Length ? navigation : back;
+        return (prefix + action + suffix, width);
     }
 
     private string ChangesMessage() => session.Changes.State switch
@@ -57,12 +69,14 @@ internal sealed partial class MainWindow
     private void DrawChanges(int width)
     {
         var list = session.Changes;
-        var title = width >= 23 ? "Git Changes   Alt+2" : width >= 15 ? "Git Changes" : "Git";
+        var header = ChangesHeaderRows;
+        var title = header == 0 && (list.IsStale || list.IsRefreshing)
+            ? CompactTitle(width, list.IsStale)
+            : width >= 23 ? "Git Changes   Alt+2" : width >= 15 ? "Git Changes" : "Git";
         var focused = !Dialog && session.Focus == SessionFocus.Changes;
         var style = focused ? TerminalTheme.Directory : TerminalTheme.Title;
         _frame.Write(0, 0, width + 2, $"{TerminalTheme.Frame}┌{Title(title, width, style)}┬");
 
-        var header = ChangesHeaderRows;
         if (header != 0 && list.Snapshot is { } snapshot)
         {
             var branch = snapshot.Branch ?? $"HEAD detached at {snapshot.Head?[..Math.Min(8, snapshot.Head.Length)]}";
@@ -70,6 +84,8 @@ internal sealed partial class MainWindow
                 branch += " (no commits)";
             if (list.IsStale)
                 branch = ChangesMessage() + "  " + branch;
+            else if (list.IsRefreshing)
+                branch = "Updating…  " + branch;
             var color = list.IsStale ? TerminalTheme.Error : TerminalTheme.Muted;
             _frame.Write(1, 1, width, color + TerminalText.Clip(" " + branch, width));
         }
@@ -89,6 +105,12 @@ internal sealed partial class MainWindow
                     + TerminalText.Clip(" " + ChangesMessage(), width);
             _frame.Write(1, header + row + 1, width, output);
         }
+    }
+
+    private static string CompactTitle(int width, bool stale)
+    {
+        var state = stale ? "Stale" : width >= 12 ? "Updating" : "Busy";
+        return width >= state.Length + 18 ? $"Git Changes · {state}" : width >= state.Length + 8 ? $"Git {state}" : state;
     }
 
     private string ChangeRow(int index, int width, bool focused)

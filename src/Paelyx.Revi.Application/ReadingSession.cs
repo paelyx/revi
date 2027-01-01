@@ -34,7 +34,7 @@ public sealed partial class ReadingSession : IDisposable
             git.Changed += SignalGit;
 
         var cts = new CancellationTokenSource();
-        _rootRead = new RootDirectoryRead(reader.ReadDirectoryAsync(startPath, cts.Token), cts);
+        _rootRead = new RootDirectoryRead(reader.ReadRootAsync(startPath, cts.Token), cts);
     }
 
     public string Root { get; private set; }
@@ -826,17 +826,17 @@ public sealed partial class ReadingSession : IDisposable
         if (node.Entry.IsDirectory)
             return node.IsExpanded ? CollapseOrMoveToParent() : ExpandOrEnterSelected();
 
-        return OpenDocument(node.Entry.Name, node.Entry.Path, node.RelativePath);
+        return OpenDocument(node.Entry.Name, node.Entry.Path, node.RelativePath, Preview);
     }
 
-    private bool OpenDocument(string name, string path, string relativePath)
+    private bool OpenDocument(string name, string path, string relativePath, DocumentPreview? reusePreview)
     {
         if (_close is not null)
             return false;
         if (ActiveTab?.Path != path)
             Flush(ActiveTab);
         // Transfer ownership of a ready preview before releasing its cache.
-        OpenTab(name, path, relativePath, Preview);
+        OpenTab(name, path, relativePath, reusePreview);
         ClearPreview();
         Focus = SessionFocus.Document;
         TreeVersion++;

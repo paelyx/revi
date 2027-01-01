@@ -2091,6 +2091,143 @@ public sealed class MainWindowTests
     }
 
     [Fact]
+    public void Changes_HomeAndEnd_SkipCollapsedFilesAndCancelPendingOpen()
+    {
+        var data = new Builder { PendingCheck = new() };
+        for (var i = 1; i <= 30; i++)
+            data.WithFile($"file-{i:D2}", "text");
+        var git = new ControlledGit();
+        using var session = new ReadingSession(".", data, git: git);
+        session.UpdateReads();
+        git.Finish("", session.TreeRows.Select(row => new GitChange(row.Entry.Name, '.', 'M'))
+            .Append(new("last", '.', '?')).ToArray());
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Render(140, 7);
+        window.Handle(Key(ConsoleKey.Spacebar));
+        var preview = session.Preview;
+        Assert.True(window.Handle(Key(ConsoleKey.End)));
+        Assert.Equal("file-30", session.Selected!.Name);
+        Assert.Contains("file-30", window.Render(140, 7));
+        Assert.False(window.Handle(Key(ConsoleKey.End)));
+        Assert.True(window.Handle(Key(ConsoleKey.Home)));
+        Assert.Equal("file-01", session.Selected!.Name);
+        Assert.False(window.Handle(Key(ConsoleKey.Home)));
+
+        window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+        window.Handle(Key(ConsoleKey.F4));
+        Assert.True(window.Handle(Key(ConsoleKey.End)));
+        Assert.True(data.LastCheckToken.IsCancellationRequested);
+        Assert.Equal("last", session.Changes.Selected!.Change.Path);
+        Assert.False(window.Handle(Key(ConsoleKey.End)));
+        window.Handle(Key(ConsoleKey.F4));
+        Assert.True(window.Handle(Key(ConsoleKey.Home)));
+        Assert.True(data.LastCheckToken.IsCancellationRequested);
+        window.Handle(Key(ConsoleKey.End));
+        window.Handle(Key(ConsoleKey.LeftArrow));
+        window.Handle(Key(ConsoleKey.LeftArrow));
+        Assert.True(window.Handle(Key(ConsoleKey.Home)));
+        Assert.Equal(0, session.Changes.SelectedIndex);
+        Assert.Contains(TerminalTheme.Cursor.Start + "▾ Changes", window.Render(140, 7));
+        Assert.False(window.Handle(Key(ConsoleKey.Home)));
+        window.Handle(Key(ConsoleKey.DownArrow));
+        data.PendingCheck.SetResult(null);
+        session.UpdateReads();
+        Assert.Equal(SessionFocus.Changes, session.Focus);
+        Assert.True(window.Handle(Key(ConsoleKey.End)));
+        Assert.Contains(TerminalTheme.Cursor.Start + "▸ Unversioned Files", window.Render(140, 7));
+        Assert.Same(preview, session.Preview);
+    }
+
+    [Fact]
+    public void HomeAndEnd_EmptyTreeAndList_KeepSelectionEmpty()
+    {
+        using var session = Prepare(new Builder());
+        var window = new MainWindow(session);
+        Assert.False(window.Handle(Key(ConsoleKey.Home)));
+        Assert.False(window.Handle(Key(ConsoleKey.End)));
+        window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+        Assert.False(window.Handle(Key(ConsoleKey.Home)));
+        Assert.False(window.Handle(Key(ConsoleKey.End)));
+        Assert.Equal(-1, session.SelectedIndex);
+        Assert.Equal(-1, session.Changes.SelectedIndex);
+    }
+
+    [Theory]
+    [InlineData(32)]
+    [InlineData(140)]
+    public void Changes_MinimumHeight_TitleShowsStaleUntilRecovery(int width)
+    {
+        var git = new ControlledGit();
+        using var session = new ReadingSession(".", new Builder(), git: git);
+        session.UpdateReads();
+        git.Finish("", new GitChange("x", '.', 'M'));
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+        window.Render(width, 4);
+        git.Fail();
+        session.UpdateReads();
+        Assert.Contains("Stale", window.Render(width, 4));
+        window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+        git.Finish("", new GitChange("x", '.', 'M'));
+        session.UpdateReads();
+        var recovered = window.Render(width, 4);
+        Assert.Contains("Git", recovered);
+        Assert.DoesNotContain("Stale", recovered);
+    }
+
+    [Theory]
+    [InlineData(94)]
+    [InlineData(95)]
+    [InlineData(220)]
+    public void Changes_FooterPreservesPathAndRedrawsBothSlotsOnFocusChange(int width)
+    {
+        const string path = "src/feature/invoices/MyOtherTestFile.cs";
+        var git = new ControlledGit();
+        using var session = new ReadingSession(".", new Builder().WithFile("a.txt", "text"), git: git);
+        session.UpdateReads();
+        git.Finish("", new GitChange(path, '.', 'M'));
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Render(width, 8);
+        for (var i = 0; i < 2; i++)
+        {
+            window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+            var changes = window.Render(width, 8);
+            Assert.Contains($"\e[8;2H\e[{width - 2}X", changes);
+            Assert.Contains(TerminalTheme.GitColor('M') + path, changes);
+            Assert.Contains("F4 Edit", changes);
+            window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt));
+            var tree = window.Render(width, 8);
+            Assert.Contains($"\e[8;2H\e[{width - 2}X", tree);
+            Assert.Contains("Ctrl+Q Quit", tree);
+        }
+    }
+
+    [Fact]
+    public void Changes_WiderFooter_NeverShowsLessOfThePath()
+    {
+        var git = new ControlledGit();
+        using var session = new ReadingSession(".", new Builder(), git: git);
+        session.UpdateReads();
+        git.Finish("", new GitChange(new string('x', 120), '.', 'M'));
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+        var previous = 0;
+        for (var width = 32; width <= 180; width++)
+        {
+            var frame = window.Render(width, 8);
+            var footer = frame[frame.LastIndexOf("\e[8;2H", StringComparison.Ordinal)..];
+            var visible = footer.Count(c => c == 'x');
+            Assert.True(visible >= previous, $"Path shortened at width {width}");
+            previous = visible;
+        }
+        Assert.Equal(120, previous);
+    }
+
+    [Fact]
     public void Changes_UsesColorForAddedAndModifiedFilesAndKeepsOtherMarkers()
     {
         var git = new ControlledGit();
@@ -2267,9 +2404,13 @@ public sealed class MainWindowTests
 
         public ReadError? CheckError { get; set; }
         public TaskCompletionSource<ReadError?>? PendingCheck { get; set; }
+        public CancellationToken LastCheckToken { get; private set; }
 
-        public Task<ReadError?> CheckFileAsync(string path, CancellationToken token) =>
-            PendingCheck?.Task ?? Task.FromResult(CheckError);
+        public Task<ReadError?> CheckFileAsync(string path, CancellationToken token)
+        {
+            LastCheckToken = token;
+            return PendingCheck?.Task ?? Task.FromResult(CheckError);
+        }
 
         public Task<FilePreview> ReadFileAsync(string path, CancellationToken token) => _files[path];
     }

@@ -739,6 +739,76 @@ public sealed class ReadingSessionIntegrationTests
     }
 
     [Fact]
+    public async Task Changes_OpeningPreviewAfterExternalEdit_ReadsTheWorkingFile()
+    {
+        using var repo = new Fixture().WithFile("README.md", "doc").WithFile("a.txt", "before");
+        Git(repo, "init", "-b", "main");
+        Git(repo, "add", ".");
+        Git(repo, "commit", "-m", "initial");
+        using var git = new GitStatusReader();
+        using var session = new ReadingSession(repo.Root, new ProjectReader(), git: git);
+        await WaitForPendingReadsAsync(session);
+        session.MoveSelectionBy(-1);
+        Assert.Equal("a.txt", session.Selected!.Name);
+        session.PreviewSelected();
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal("before", session.Preview!.Content!.Lines[0]);
+        repo.WithFile("a.txt", "after");
+        await WaitForGitAsync(session, () => session.Changes.Selected?.Change.Path == "a.txt");
+        session.FocusChanges();
+        session.OpenChange();
+        await WaitForPendingReadsAsync(session);
+        Assert.Null(session.Preview);
+        Assert.Equal("after", session.Editor!.Content!.Lines[0]);
+    }
+
+    [Theory]
+    [InlineData("src")]
+    [InlineData("src/A.txt")]
+    public async Task Changes_DifferentStartupCasing_ReusesEditedTabAndMarker(string start)
+    {
+        using var repo = new Fixture().WithFile("Src/a.txt", "original");
+        if (!Directory.Exists(repo.PathOf("src")))
+            return;
+        Git(repo, "init", "-b", "main");
+        using var git = new GitStatusReader();
+        using var session = new ReadingSession(repo.PathOf(start), new ProjectReader(), settings: new(false), git: git);
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal('?', session.Changes.Snapshot!.Marker(session.Selected!.Path));
+        session.OpenSelected();
+        Assert.True(session.Insert("local "));
+        session.FocusChanges();
+        Assert.Equal("Src/a.txt", session.Changes.Selected!.Change.Path);
+        Assert.True(session.IsModified(session.Changes.Selected.FullPath));
+        session.OpenChange();
+        await WaitForPendingReadsAsync(session);
+        Assert.Same(Assert.Single(session.Tabs), session.Editor);
+        Assert.Equal("local original", session.Editor!.Content!.Lines[0]);
+        Assert.Equal("original", File.ReadAllText(repo.PathOf("Src/a.txt")));
+    }
+
+    [Fact]
+    public async Task Changes_NestedRepositoryAppearsAndMovesAway_ReplacesWatchers()
+    {
+        using var repo = new Fixture().WithFile("src/deep/a.txt", "original");
+        Git(repo, "init", "-b", "parent");
+        using var git = new GitStatusReader();
+        using var session = new ReadingSession(repo.PathOf("src/deep"), new ProjectReader(), git: git);
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal("parent", session.Changes.Snapshot!.Branch);
+        Git(repo, "-C", "src", "init", "-b", "child");
+        await WaitForGitAsync(session, () => session.Changes.Snapshot?.Branch == "child");
+        Assert.Equal("deep/a.txt", session.Changes.Selected!.Change.Path);
+        Directory.Move(repo.PathOf("src/.git"), repo.PathOf("src/backup"));
+        await WaitForGitAsync(session, () => session.Changes.Snapshot?.Branch == "parent");
+        repo.WithFile("outside.txt", "new");
+        await WaitForGitAsync(session, () => session.Changes.Snapshot?.Marker(repo.PathOf("outside.txt")) == '?');
+        Directory.Move(repo.PathOf("src/backup"), repo.PathOf("src/.git"));
+        await WaitForGitAsync(session, () => session.Changes.Snapshot?.Branch == "child");
+        Assert.Single(session.Changes.Snapshot!.Files(GitGroup.Unversioned));
+    }
+
+    [Fact]
     public async Task Changes_ExternalFileIndexBranchAndBrokenIndex_WakeIdleSession()
     {
         using var repo = new Fixture().WithDirectory("src");
@@ -803,6 +873,44 @@ public sealed class ReadingSessionIntegrationTests
         using var missing = new GitStatusReader(repo.PathOf("nonexistent.exe"));
         Assert.Equal(GitState.OutsideRepository, (await git.ReadAsync(repo.Root, 1, default)).State);
         Assert.Equal(GitState.Unavailable, (await missing.ReadAsync(repo.Root, 1, default)).State);
+    }
+
+    [Fact]
+    public async Task Changes_InheritedGitPaths_DoNotRedirectDiscoveryOrOpening()
+    {
+        using var repo = new Fixture().WithFile("local.txt", "local");
+        using var other = new Fixture().WithFile("other.txt", "other");
+        Git(repo, "init", "-b", "local");
+        Git(other, "init", "-b", "other");
+        Git(other, "add", ".");
+        var overrides = new Dictionary<string, string>
+        {
+            ["GIT_DIR"] = other.PathOf(".git"),
+            ["GIT_COMMON_DIR"] = other.PathOf(".git"),
+            ["GIT_WORK_TREE"] = other.Root,
+            ["GIT_INDEX_FILE"] = other.PathOf(".git/index")
+        };
+        var previous = overrides.Keys.ToDictionary(key => key, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var (key, value) in overrides)
+                Environment.SetEnvironmentVariable(key, value);
+            using var git = new GitStatusReader();
+            using var session = new ReadingSession(repo.Root, new ProjectReader(), git: git);
+            await WaitForPendingReadsAsync(session);
+            Assert.Equal("local", session.Changes.Snapshot!.Branch);
+            Assert.Equal(repo.PathOf("local.txt"), session.Changes.Selected!.FullPath);
+            session.FocusChanges();
+            session.OpenChange();
+            await WaitForPendingReadsAsync(session);
+            Assert.Equal("local", session.Editor!.Content!.Lines[0]);
+            Assert.Equal(other.Root, Environment.GetEnvironmentVariable("GIT_WORK_TREE"));
+        }
+        finally
+        {
+            foreach (var (key, value) in previous)
+                Environment.SetEnvironmentVariable(key, value);
+        }
     }
 
     [Fact]
