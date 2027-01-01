@@ -1440,10 +1440,19 @@ public sealed class MainWindowTests
         Assert.Contains("Ctrl+C Ctrl+R", window.Render(32, 8));
     }
 
-    private sealed class DelayedWriter : IFileWriter
+    private sealed class DelayedWriter : TimeProvider, IFileWriter
     {
         public TaskCompletionSource<SaveResult> Pending { get; } = new();
-        public Task<SaveResult> SaveAsync(string path, FilePreview snapshot, string expectedVersion) => Pending.Task;
+        public List<string> Paths { get; } = [];
+        public long Milliseconds { get; set; }
+        public override long TimestampFrequency => 1000;
+        public override long GetTimestamp() => Milliseconds;
+
+        public Task<SaveResult> SaveAsync(string path, FilePreview snapshot, string expectedVersion)
+        {
+            Paths.Add(path);
+            return Pending.Task;
+        }
     }
 
     private sealed class Clipboard : IClipboard
@@ -1586,6 +1595,395 @@ public sealed class MainWindowTests
         Assert.Contains(tail, Row(TerminalTheme.Foreground(HighlightKind.Keyword) + "fo"));
     }
 
+    [Theory]
+    [InlineData(ConsoleKey.F3)]
+    [InlineData(ConsoleKey.Enter)]
+    public async Task Find_RoutesExactShortcutsAndRefreshesBothMatchesOnOneLine(ConsoleKey next)
+    {
+        var data = new Builder().WithFile("a", "cat CAT Cat", "other");
+        using var session = Prepare(data);
+        var window = new MainWindow(session, new Clipboard { Text = "cat" });
+        var open = Key(ConsoleKey.F, ConsoleModifiers.Control);
+        Assert.False(window.Handle(open));
+        window.Handle(Key(ConsoleKey.Spacebar));
+        Assert.False(window.Handle(open));
+        window.Handle(Key(ConsoleKey.Enter));
+        window.Render(80, 8);
+        Assert.False(window.Handle(Key(ConsoleKey.F, ConsoleModifiers.Control | ConsoleModifiers.Shift)));
+        Assert.True(window.Handle(open));
+        Assert.Contains("0/0", window.Render(80, 8));
+        window.Handle(Key(ConsoleKey.V, ConsoleModifiers.Control));
+        Assert.Contains("…", window.Render(80, 8));
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        session.UpdateReads();
+        var first = window.Render(80, 8);
+        Assert.Contains("1/3", first);
+        Assert.Contains(TerminalTheme.CurrentMatch + "cat", first);
+        Assert.Contains(TerminalTheme.Match + "CAT", first);
+        Assert.False(window.Handle(Key(next, ConsoleModifiers.Control)));
+        var matches = session.Search!.Matches;
+        window.HandleRepeated(Key(next), 2);
+        var third = window.Render(80, 8);
+        Assert.Contains("3/3", third);
+        Assert.Contains(TerminalTheme.Match + "cat", third);
+        Assert.Contains(TerminalTheme.CurrentMatch + "Cat", third);
+        Assert.DoesNotContain("other", third);
+        Assert.Empty(window.Render(80, 8));
+        window.Handle(Key(next, ConsoleModifiers.Shift));
+        var second = window.Render(80, 8);
+        Assert.Contains("2/3", second);
+        var full = new MainWindow(session).Render(80, 8);
+        foreach (var frame in new[] { second, full })
+            Assert.Contains(TerminalTheme.Match + "cat" + TerminalTheme.Background + " " + TerminalTheme.CurrentMatch + "CAT", frame);
+        Assert.Same(matches, session.Search.Matches);
+        Assert.Null(session.PendingRead);
+        window.Handle(Key(ConsoleKey.Escape));
+        var closed = window.Render(80, 8);
+        Assert.Contains("└", closed);
+        Assert.Contains("cat CAT Cat", closed);
+        Assert.DoesNotContain(TerminalTheme.Match, closed);
+        Assert.Equal(new TextPosition(0, 4), session.Editor!.Caret);
+        Assert.Null(session.Editor.Selection);
+        Assert.False(session.Editor.IsModified);
+    }
+
+    [Theory]
+    [InlineData(0, 3, "кот")]
+    [InlineData(3, 0, "кот")]
+    [InlineData(0, 4, "кот ")]
+    public async Task Find_PrefillsBothSelectionDirectionsAndRestoresOnNoMatch(int anchor, int caret, string expected)
+    {
+        using var session = Prepare(new Builder().WithFile("a", "кот кот"));
+        session.OpenSelected();
+        session.MoveCaret(new(0, anchor), false);
+        session.MoveCaret(new(0, caret), true, 6);
+        var view = session.Editor!.CaptureView();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.F, ConsoleModifiers.Control));
+        Assert.Equal(expected, session.Search!.Query);
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        session.UpdateReads();
+        Assert.Null(session.Editor.Selection);
+        window.Handle(new('x', ConsoleKey.X, false, false, false));
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        session.UpdateReads();
+        Assert.Contains("0/0", window.Render(32, 4));
+        window.Handle(Key(ConsoleKey.Escape));
+        Assert.Equal(view, session.Editor.CaptureView());
+    }
+
+    [Theory]
+    [InlineData(ConsoleKey.W, ConsoleModifiers.Alt, true)]
+    [InlineData(ConsoleKey.W, ConsoleModifiers.Alt, false)]
+    [InlineData(ConsoleKey.Q, ConsoleModifiers.Control, true)]
+    public void Find_WhileClosingActiveTab_KeepsTheQueryInThatTabWhenItsSaveFinishes(
+        ConsoleKey close, ConsoleModifiers modifiers, bool autoSave)
+    {
+        var data = new Builder().WithFile("a", "old").WithFile("b", "");
+        var writer = new DelayedWriter();
+        using var session = new ReadingSession(".", data, writer, new(autoSave), writer);
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.DownArrow));
+        window.Handle(Key(ConsoleKey.Enter));
+        session.UpdateReads();
+        var owner = session.Editor!;
+        session.Insert("local");
+        if (!autoSave)
+            Assert.True(window.Handle(Key(ConsoleKey.S, ConsoleModifiers.Control)));
+        Assert.True(window.Handle(Key(close, modifiers)));
+        Assert.Equal(["b"], writer.Paths);
+
+        Assert.True(window.Handle(Key(ConsoleKey.F, ConsoleModifiers.Control)));
+        window.Handle(new('h', ConsoleKey.H, false, false, false));
+        Assert.Contains(TerminalTheme.Text + "h", window.Render(80, 8));
+        writer.Pending.SetResult(new("saved"));
+        session.UpdateReads();
+        window.Handle(new('i', ConsoleKey.I, false, false, false));
+        window.Handle(new('t', ConsoleKey.T, false, false, false));
+        writer.Milliseconds += 1000;
+        session.UpdateReads();
+
+        Assert.False(session.ShouldQuit);
+        Assert.Same(owner, session.Editor);
+        Assert.Equal("hit", session.Search!.Query);
+        Assert.Equal("local", owner.Content!.Lines[0]);
+        Assert.False(owner.IsModified);
+        Assert.Equal("old", session.Tabs[0].Content!.Lines[0]);
+        Assert.False(session.Tabs[0].IsModified);
+        Assert.Equal(["b"], writer.Paths);
+        Assert.True(window.Handle(Key(ConsoleKey.W, ConsoleModifiers.Alt)));
+        Assert.Equal("a", Assert.Single(session.Tabs).Name);
+    }
+
+    [Fact]
+    public void Find_WhileClosingOtherTabs_TypingNeverEditsOrSavesTheActiveFile()
+    {
+        var data = new Builder().WithFile("a", "first").WithFile("b", "second");
+        var writer = new DelayedWriter();
+        using var session = new ReadingSession(".", data, writer, clock: writer);
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local ");
+        window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt));
+        window.Handle(Key(ConsoleKey.DownArrow));
+        window.Handle(Key(ConsoleKey.Enter));
+        session.UpdateReads();
+        Assert.True(window.Handle(Key(ConsoleKey.X, ConsoleModifiers.Alt)));
+        Assert.Null(session.ClosePrompt);
+
+        Assert.True(window.Handle(Key(ConsoleKey.F, ConsoleModifiers.Control)));
+        foreach (var ch in "hit")
+            window.Handle(new(ch, ConsoleKey.A, false, false, false));
+        writer.Pending.SetResult(new("saved"));
+        session.UpdateReads();
+        writer.Milliseconds += 1000;
+        session.UpdateReads();
+
+        Assert.Equal("hit", session.Search!.Query);
+        var tab = Assert.Single(session.Tabs);
+        Assert.Equal("second", tab.Content!.Lines[0]);
+        Assert.False(tab.IsModified);
+        Assert.False(session.Undo());
+        Assert.Equal(["a"], writer.Paths);
+    }
+
+    [Fact]
+    public void Find_ReloadBetweenKeystrokes_KeepsTypingInTheQueryAndTheNewFileClean()
+    {
+        var data = new Builder().WithFile("a", "original");
+        var writer = new DelayedWriter();
+        using var session = new ReadingSession(".", data, writer, clock: writer);
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("local ");
+        session.SaveActive();
+        writer.Pending.SetResult(new(Error: SaveError.Conflict));
+        session.UpdateReads();
+        data.DelayReload("a");
+        window.Handle(Key(ConsoleKey.R, ConsoleModifiers.Control));
+        window.Render(80, 8);
+        window.Handle(Key(ConsoleKey.Enter));
+        window.Handle(Key(ConsoleKey.F, ConsoleModifiers.Control));
+        window.Handle(new('h', ConsoleKey.H, false, false, false));
+        window.Handle(new('t', ConsoleKey.T, false, false, false));
+        window.Handle(Key(ConsoleKey.LeftArrow));
+        Assert.Contains("ht", window.Render(80, 8));
+
+        data.Pending.SetResult(new(["external"], Version: "new"));
+        session.UpdateReads();
+        window.Handle(new('i', ConsoleKey.I, false, false, false));
+        writer.Milliseconds += 1000;
+        session.UpdateReads();
+
+        Assert.Equal("hit", session.Search!.Query);
+        Assert.Equal(2, session.Search.Caret);
+        window.Handle(Key(ConsoleKey.Escape));
+        Assert.Equal("external", session.Editor!.Content!.Lines[0]);
+        Assert.False(session.Editor.IsModified);
+        Assert.False(session.Undo());
+        Assert.False(session.Undo(redo: true));
+        Assert.Equal(["a"], writer.Paths);
+    }
+
+    [Fact]
+    public async Task Find_ConflictCopyShortcutCopiesTheVisibleSelectionWithoutClosingFind()
+    {
+        using var session = Prepare(new Builder().WithFile("a", "xyz"));
+        session.OpenSelected();
+        session.MoveCaret(new(0, 1), true);
+        session.Editor!.SaveError = SaveError.Conflict;
+        var clipboard = new Clipboard { Text = "old" };
+        var window = new MainWindow(session, clipboard);
+        window.Handle(Key(ConsoleKey.F, ConsoleModifiers.Control));
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        session.UpdateReads();
+        session.InsertSearchText("qq");
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        session.UpdateReads();
+        var frame = window.Render(120, 12);
+        Assert.Contains("Ctrl+C copy", frame);
+        Assert.Contains(TerminalTheme.Selection + "x", frame);
+        window.Handle(Key(ConsoleKey.C, ConsoleModifiers.Control));
+
+        Assert.Equal("x", clipboard.Text);
+        Assert.Equal("xqq", session.Search!.Query);
+        Assert.Equal("x", session.Editor.SelectedText);
+        Assert.False(session.Editor.IsModified);
+    }
+
+    [Theory]
+    [InlineData(40, "a❤", "a❤️")]
+    [InlineData(40, "a1", "a1️⃣")]
+    [InlineData(5000, "a1", "a1️⃣")]
+    public async Task Find_ShowsTheWholeFinalGraphemeAtTheRightEdge(int prefix, string query, string match)
+    {
+        using var session = Prepare(new Builder().WithFile("a", new string('x', prefix) + match + " tail"));
+        session.OpenSelected();
+        session.OpenSearch();
+        session.InsertSearchText(query);
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        session.UpdateReads();
+        var frame = new MainWindow(session).Render(32, 4);
+
+        Assert.Contains(TerminalTheme.CurrentMatch + match + TerminalTheme.Background, frame);
+        Assert.Equal(query, session.Search!.Query);
+        Assert.Equal(new TextPosition(0, prefix), session.Search.Current);
+    }
+
+    [Fact]
+    public async Task Find_LeadingCombiningMarkHasAVisibleBaseOnlyInTheField()
+    {
+        using var session = Prepare(new Builder().WithFile("a", "e\u0301"));
+        session.OpenSelected();
+        session.OpenSearch();
+        session.InsertSearchText("\u0301");
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        var frame = window.Render(32, 4);
+
+        Assert.Contains(TerminalTheme.CurrentMatch + "e\u0301", frame);
+        Assert.Contains(TerminalTheme.Text + "◌\u0301", frame);
+        Assert.Contains("\e[3;8H\e[?25h", frame);
+        Assert.Equal("\u0301", session.Search!.Query);
+        Assert.Equal(new TextPosition(0, 1), session.Search.Current);
+        window.Handle(Key(ConsoleKey.Home));
+        Assert.Contains("\e[3;7H\e[?25h", window.Render(32, 4));
+        window.Handle(Key(ConsoleKey.Delete));
+        Assert.Empty(session.Search.Query);
+        Assert.DoesNotContain("◌", window.Render(32, 4));
+    }
+
+    [Fact]
+    public void Find_EditsGraphemesAndRejectsBadPasteWithoutEditingDocument()
+    {
+        var clipboard = new Clipboard();
+        using var session = Prepare(new Builder().WithFile("a", "original"));
+        session.OpenSelected();
+        session.Insert("change");
+        var window = new MainWindow(session, clipboard);
+        var paste = Key(ConsoleKey.V, ConsoleModifiers.Control);
+        window.Handle(Key(ConsoleKey.F, ConsoleModifiers.Control));
+        window.Handle(paste);
+        Assert.Contains("Cannot read text", window.Render(80, 6));
+        clipboard.Text = "bad\r\npaste";
+        window.Handle(paste);
+        Assert.Contains("one line only", window.Render(80, 6));
+        Assert.Empty(session.Search!.Query);
+        foreach (var c in "Я👩‍💻e\u0301")
+            window.Handle(new(c, ConsoleKey.A, false, false, false));
+        window.Handle(Key(ConsoleKey.LeftArrow));
+        window.Handle(Key(ConsoleKey.Backspace));
+        window.Handle(Key(ConsoleKey.Home));
+        window.Handle(Key(ConsoleKey.RightArrow));
+        window.Handle(Key(ConsoleKey.Delete));
+        window.Handle(Key(ConsoleKey.Spacebar));
+        window.Handle(Key(ConsoleKey.Home));
+        window.Handle(new('@', ConsoleKey.Q, false, true, true));
+        window.Handle(Key(ConsoleKey.End));
+        window.HandleRepeated(new('x', ConsoleKey.X, false, false, false), 3);
+        window.Handle(Key(ConsoleKey.Z, ConsoleModifiers.Control));
+        window.Handle(Key(ConsoleKey.Z, ConsoleModifiers.Control | ConsoleModifiers.Shift));
+        Assert.Equal("@Я xxx", session.Search.Query);
+        Assert.Equal(6, session.Search.Caret);
+        Assert.Equal("changeoriginal", session.Editor!.Content!.Lines[0]);
+        window.Handle(Key(ConsoleKey.Q, ConsoleModifiers.Control));
+        Assert.Null(session.Search);
+        Assert.NotNull(session.ClosePrompt);
+        Assert.False(window.Handle(Key(ConsoleKey.F, ConsoleModifiers.Control)));
+    }
+
+    [Fact]
+    public async Task Find_ScrollsBothAxesAndRestoresAfterResizeAndTabSwitch()
+    {
+        var query = new string('界', 10) + "xyz";
+        using var session = Prepare(new Builder().WithFile("a", "first").WithFile("b", "first", "", "\t" + new string('a', 60) + query));
+        session.MoveSelection(1);
+        session.OpenSelected();
+        session.UpdateReads();
+        var window = new MainWindow(session, new Clipboard { Text = query });
+        window.Render(31, 4);
+        Assert.False(window.Handle(Key(ConsoleKey.F, ConsoleModifiers.Control)));
+        window.Render(32, 4);
+        window.Handle(Key(ConsoleKey.F, ConsoleModifiers.Control));
+        window.Handle(Key(ConsoleKey.V, ConsoleModifiers.Control));
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        session.UpdateReads();
+        var narrow = window.Render(32, 4);
+        Assert.Contains("xyz", narrow);
+        Assert.Contains("1/1", narrow);
+        Assert.Equal((2, 64), (session.FirstLine, session.FirstColumn));
+        Assert.Contains(TerminalTheme.CurrentMatch + query, window.Render(80, 8));
+        Assert.Empty(window.Render(80, 8));
+        window.Handle(Key(ConsoleKey.LeftArrow, ConsoleModifiers.Control | ConsoleModifiers.Alt));
+        var switched = window.Render(80, 8);
+        Assert.Null(session.Search);
+        Assert.Contains("└", switched);
+        Assert.DoesNotContain(TerminalTheme.CurrentMatch, switched);
+        Assert.Equal(default, session.Editor!.Caret);
+    }
+
+    [Fact]
+    public async Task Find_LateSyntaxColorsPreserveCurrentMatchAndDoNotRestartSearch()
+    {
+        var data = new Builder().WithFile("a.cs", "int x = 1;");
+        using var session = new ReadingSession(".", data, highlighter: new CSharpHighlighter());
+        session.UpdateReads();
+        session.OpenSelected();
+        session.OpenSearch();
+        session.InsertSearchText("int");
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        session.UpdateReads();
+        var matches = session.Search!.Matches;
+        var window = new MainWindow(session);
+        Assert.Contains(TerminalTheme.CurrentMatch + "int", window.Render(80, 5));
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        session.UpdateReads();
+        var colored = window.Render(80, 5);
+        Assert.Contains(TerminalTheme.Foreground(HighlightKind.Keyword) + TerminalTheme.CurrentMatch + "int", colored);
+        Assert.Same(matches, session.Search.Matches);
+        Assert.Null(session.PendingRead);
+    }
+
+    [Fact]
+    public async Task Find_OnePasteRemainsOneUndoAfterNavigatingOffScreen()
+    {
+        using var session = Prepare(new Builder().WithFile("a", "base"));
+        session.OpenSelected();
+        var clipboard = new Clipboard { Text = "oneId" + new string('\n', 80) + "OneId" };
+        var window = new MainWindow(session, clipboard);
+        var paste = Key(ConsoleKey.V, ConsoleModifiers.Control);
+        window.Render(64, 6);
+        window.Handle(paste);
+        clipboard.Text = "oneId";
+        async Task<string> FindAsync()
+        {
+            window.Handle(Key(ConsoleKey.F, ConsoleModifiers.Control));
+            window.Handle(paste);
+            await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+            session.UpdateReads();
+            return window.Render(64, 6);
+        }
+
+        Assert.Contains("1/2", await FindAsync());
+        window.Handle(Key(ConsoleKey.F3));
+        Assert.Contains(TerminalTheme.CurrentMatch + "OneId", window.Render(64, 6));
+        Assert.True(session.FirstLine > 0);
+        window.Handle(Key(ConsoleKey.Enter, ConsoleModifiers.Shift));
+        window.Handle(Key(ConsoleKey.Escape));
+        Assert.Equal(default, session.Editor!.Caret);
+        window.Handle(Key(ConsoleKey.Z, ConsoleModifiers.Control));
+        Assert.Contains("0/0", await FindAsync());
+        Assert.Equal("base", Assert.Single(session.Editor.Content!.Lines));
+        window.Handle(Key(ConsoleKey.Escape));
+        window.Handle(Key(ConsoleKey.Z, ConsoleModifiers.Control | ConsoleModifiers.Shift));
+        Assert.Contains("1/2", await FindAsync());
+        Assert.True(session.Editor.IsModified);
+    }
+
     private static ReadingSession Prepare(Builder data)
     {
         var session = new ReadingSession(".", data, settings: new(false));
@@ -1660,6 +2058,8 @@ public sealed class MainWindowTests
             _files.Add(name, Pending.Task);
             return this;
         }
+
+        public void DelayReload(string name) => _files[name] = Pending.Task;
 
         public Task<DirectoryListing> ReadDirectoryAsync(string startPath, CancellationToken token)
         {

@@ -6,6 +6,8 @@ internal static class TerminalTheme
 {
     public const string Background = "\e[48;2;24;22;22m";
     public const string Selection = "\e[48;2;65;68;92m";
+    public const string Match = "\e[48;2;34;63;67m";
+    public const string CurrentMatch = "\e[48;2;98;65;25m";
     public const string Frame = "\e[38;2;70;68;81m";
     public const string Title = "\e[38;2;168;172;188m";
     public const string Text = "\e[38;2;224;224;232m";

@@ -7,6 +7,29 @@ namespace Paelyx.Revi.Host.Tests;
 public sealed class TerminalTextTests
 {
     [Theory]
+    [InlineData("abcabc", "abc", 1, 4, "bc", "ab")]
+    [InlineData("\t界\t界", "\t界", 2, 6, "  界", "  ")]
+    [InlineData("a\u0301 a\u0301", "\u0301", 0, 3, "a\u0301", "a\u0301")]
+    public void Slice_HighlightsVisiblePartsAndResetsColors(string text, string query, int offset, int width,
+        string first, string second)
+    {
+        var tab = new DocumentTab("a", "a", "a", () => { });
+        tab.ApplyRead(new([text]));
+        var search = new DocumentSearch(tab);
+        search.Replace(0, 0, query);
+        search.Complete(SearchMatches.Find(tab.Snapshot!.Value, query, default));
+        Assert.Equal(default, tab.Caret);
+        var actual = TerminalText.Slice(text, width, offset, out _, editor: true,
+            spans: [new(0, text.Length, HighlightKind.Comment)], baseColor: TerminalTheme.Code, search: search);
+
+        Assert.Contains(TerminalTheme.CurrentMatch + first, actual);
+        Assert.Contains(TerminalTheme.Match + second, actual);
+        Assert.StartsWith(TerminalTheme.Foreground(HighlightKind.Comment), actual);
+        Assert.EndsWith(TerminalTheme.Code + TerminalTheme.Background, actual);
+    }
+
+    [Theory]
+
     [InlineData(0, 9, true)]
     [InlineData(3, 10, true)]
     [InlineData(5, 6, false)]
@@ -30,6 +53,45 @@ public sealed class TerminalTextTests
     {
         var result = TerminalText.Slice("12345", 4, 0, out _, spans: [new(0, 3, HighlightKind.Number), new(3, 5, HighlightKind.Keyword)]);
         Assert.Equal(TerminalTheme.Foreground(HighlightKind.Number) + "123" + TerminalTheme.Text + "…", result);
+    }
+
+    [Fact]
+    public void LineMap_KeepsLongLinesForClippingAndIgnoresReplacedText()
+    {
+        var map = new TerminalText.LineMap();
+        var first = new string('я', 5000) + "hit";
+        var second = new string('界', 5000) + "hit";
+        var third = new string('ж', 5000) + "hit";
+        Assert.Equal(5000, map.Cell(first, 5000));
+        Assert.Equal(10000, map.Cell(second, 5000));
+        Assert.Equal(5000, map.Cell(third, 5000));
+
+        Assert.InRange(map.Start(first, 4999).Column, 4744, 4999);
+        Assert.Equal("яhit", TerminalText.Slice(first, 4, 4999, out _, editor: true, map: map));
+        Assert.Equal(5000, map.Cell(first, 5000));
+        Assert.InRange(map.Start(second, 9998).Column, 4744, 4999);
+        Assert.Equal("界hit", TerminalText.Slice(second, 5, 9998, out _, editor: true, map: map));
+        var edited = "界" + first[1..];
+        Assert.Equal(default, map.Start(edited, 4999));
+        Assert.Equal(5001, map.Cell(edited, 5000));
+        Assert.InRange(map.Start(third, 4999).Column, 4744, 4999);
+        Assert.InRange(map.Start(second, 9998).Column, 4744, 4999);
+    }
+
+    [Fact]
+    public void LineMap_ReleasesEarlierLinesWhenTheirCombinedLengthExceedsOneDocument()
+    {
+        var map = new TerminalText.LineMap();
+        var first = new string('я', FilePreview.MaxBytes / 2);
+        var second = new string('ю', FilePreview.MaxBytes / 2);
+        var third = new string('ж', 5000);
+        map.Cell(first, 4096);
+        map.Cell(second, 4096);
+        Assert.Equal((4096, 4096), map.Start(first, 4096));
+        map.Cell(third, 4096);
+
+        Assert.Equal(default, map.Start(first, 4096));
+        Assert.Equal((4096, 4096), map.Start(third, 4096));
     }
 
     [Fact]

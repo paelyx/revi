@@ -51,7 +51,10 @@ public sealed partial class ReadingSession : IDisposable
         private set
         {
             if (field != value)
+            {
+                CloseSearch();
                 CancelHighlight();
+            }
             field = value;
         }
     }
@@ -63,6 +66,7 @@ public sealed partial class ReadingSession : IDisposable
         {
             if (field != value)
             {
+                CloseSearch();
                 CancelHighlight();
                 if (field is { SourceTab: null, Snapshot: { } previous } && ActiveTab?.DocumentId != previous.DocumentId)
                     ReleaseHighlights(previous.DocumentId);
@@ -191,6 +195,12 @@ public sealed partial class ReadingSession : IDisposable
             if (reloading)
                 ReleaseHighlights(tab.DocumentId);
             tab.ApplyRead(content);
+            if (Search is { } search && search.Owner == tab)
+            {
+                // Keep input in Find, but anchor the new scan to the reloaded document.
+                Search = new(tab, search.Query, search.Caret);
+                RequestSearch(Search);
+            }
             if (reloading && ClosePrompt?.Contains(tab) == true)
             {
                 ClosePrompt = null;
@@ -273,7 +283,9 @@ public sealed partial class ReadingSession : IDisposable
             changed = true;
         }
 
-        return UpdateHighlight() || changed;
+        changed |= UpdateHighlight();
+        changed |= UpdateSearch();
+        return changed;
     }
 
     public bool RevealActiveFile()
@@ -556,6 +568,7 @@ public sealed partial class ReadingSession : IDisposable
             return;
         }
 
+        CloseSearch();
         if (Focus == SessionFocus.Document)
             Flush(tab);
         if (ClearPreview() || Focus != SessionFocus.Tree)
@@ -624,6 +637,7 @@ public sealed partial class ReadingSession : IDisposable
         if (Focus == SessionFocus.Tree)
             return false;
 
+        CloseSearch();
         Flush(ActiveTab);
         Focus = SessionFocus.Tree;
         TreeVersion++;
@@ -859,6 +873,9 @@ public sealed partial class ReadingSession : IDisposable
             return;
 
         _disposed = true;
+        CancelSearch();
+        _searchWork?.Cancellation.Dispose();
+        _searchWork = null;
         CancelHighlight();
         _highlight?.Window.Dispose();
         _highlight?.Cancellation.Dispose();
@@ -1085,6 +1102,7 @@ public sealed partial class ReadingSession : IDisposable
             + (_rootRead is not null ? 1 : 0)
             + (_previewRead is not null ? 1 : 0)
             + (_highlight is null ? 0 : 1)
+            + (_searchWork is null ? 0 : 1)
             + _tabReads.Count
             + _directoryReads.Count + _writes.Count;
 
@@ -1093,6 +1111,8 @@ public sealed partial class ReadingSession : IDisposable
 
         if (count == 1)
         {
+            if (_searchWork is not null)
+                return _searchWork.Task;
             if (_highlight is not null)
                 return _highlight.Task;
             if (_writes.Count > 0)
@@ -1112,6 +1132,8 @@ public sealed partial class ReadingSession : IDisposable
 
         var tasks = new Task[count];
         var index = 0;
+        if (_searchWork is not null)
+            tasks[index++] = _searchWork.Task;
         if (_highlight is not null)
             tasks[index++] = _highlight.Task;
         if (check is not null)

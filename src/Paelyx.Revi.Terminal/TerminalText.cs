@@ -8,38 +8,51 @@ namespace Paelyx.Revi.Terminal;
 internal static class TerminalText
 {
     // Both caret placement and clipping can resume at the same grapheme boundary.
-    // Only the active long line needs an index, and only up to the furthest visit.
+    // Charge the full length of each immutable line against one document's budget.
+    // This leaves room for every long line even when Find cycles through them all.
     internal sealed class LineMap
     {
-        private readonly List<int> _columns = [0];
-        private readonly List<int> _cells = [0];
-        private string? _line;
+        private sealed class Index
+        {
+            public List<int> Columns { get; } = [0];
+            public List<int> Cells { get; } = [0];
+        }
+
+        private readonly Dictionary<string, Index> _lines = new(ReferenceEqualityComparer.Instance);
+        private int _indexedLength;
 
         public int Cell(string text, int column)
         {
-            if (!ReferenceEquals(_line, text))
-            {
-                _line = text;
-                _columns.RemoveRange(1, _columns.Count - 1);
-                _cells.RemoveRange(1, _cells.Count - 1);
-            }
-            if (column < 4096)
+            if (column < 4096 || text.Length > FilePreview.MaxBytes)
                 return TerminalText.Cell(text, column);
-            if (_columns.Count == 1 && !text.AsSpan(0, column).ContainsAnyExceptInRange(' ', '~'))
-                return column;
 
-            var index = Floor(_columns, column);
-            var i = _columns[index];
-            var cells = _cells[index];
+            if (!_lines.TryGetValue(text, out var map))
+            {
+                if (IsAsciiPrefix(text, column))
+                    return column;
+                if (text.Length > FilePreview.MaxBytes - _indexedLength)
+                {
+                    _lines.Clear();
+                    _indexedLength = 0;
+                }
+                map = new();
+                _lines.Add(text, map);
+                _indexedLength += text.Length;
+            }
+            var columns = map.Columns;
+            var positions = map.Cells;
+            var index = Floor(columns, column);
+            var i = columns[index];
+            var cells = positions[index];
             while (i < column)
             {
                 var element = text.AsSpan(i, StringInfo.GetNextTextElementLength(text.AsSpan(i)));
                 cells += ElementWidth(element, cells);
                 i += element.Length;
-                if (i - _columns[^1] >= 256)
+                if (i - columns[^1] >= 256)
                 {
-                    _columns.Add(i);
-                    _cells.Add(cells);
+                    columns.Add(i);
+                    positions.Add(cells);
                 }
             }
             return cells;
@@ -47,10 +60,10 @@ internal static class TerminalText
 
         public (int Column, int Cell) Start(string text, int offset)
         {
-            if (!ReferenceEquals(text, _line) || _cells.Count == 1)
+            if (text.Length < 4096 || !_lines.TryGetValue(text, out var map))
                 return default;
-            var index = Floor(_cells, offset);
-            return (_columns[index], _cells[index]);
+            var index = Floor(map.Cells, offset);
+            return (map.Columns[index], map.Cells[index]);
         }
 
         private static int Floor(List<int> values, int target)
@@ -60,7 +73,11 @@ internal static class TerminalText
         }
     }
 
-    public static int Cell(string text, int column) => Measure(text.AsSpan(0, column), int.MaxValue, out _);
+    // A literal match can end inside a grapheme. Measure the entire last element.
+    private static bool IsAsciiPrefix(string text, int column) =>
+        !text.AsSpan(0, Math.Min(text.Length, column + 1)).ContainsAnyExceptInRange(' ', '~');
+
+    public static int Cell(string text, int column) => Measure(text, column, int.MaxValue, out _);
 
     public static int CaretWidth(string text, int column, int cell)
     {
@@ -70,19 +87,19 @@ internal static class TerminalText
 
     public static int Column(string text, int cell)
     {
-        Measure(text, cell, out var column);
+        Measure(text, text.Length, cell, out var column);
         return column;
     }
 
-    private static int Measure(ReadOnlySpan<char> text, int limit, out int column)
+    private static int Measure(string text, int end, int limit, out int column)
     {
-        if (!text.ContainsAnyExceptInRange(' ', '~'))
-            return column = Math.Min(limit, text.Length);
+        if (IsAsciiPrefix(text, end))
+            return column = Math.Min(limit, end);
         column = 0;
         var cells = 0;
-        while (column < text.Length && cells < limit)
+        while (column < end && cells < limit)
         {
-            var element = text.Slice(column, StringInfo.GetNextTextElementLength(text[column..]));
+            var element = text.AsSpan(column, StringInfo.GetNextTextElementLength(text.AsSpan(column)));
             var size = ElementWidth(element, cells);
             if (cells + size > limit)
                 break;
@@ -108,7 +125,8 @@ internal static class TerminalText
 
     public static string Slice(string text, int width, int offset, out bool clipped,
         int selectFrom = -1, int selectTo = -1, bool editor = false, LineMap? map = null,
-        ReadOnlySpan<HighlightSpan> spans = default, string baseColor = TerminalTheme.Text)
+        ReadOnlySpan<HighlightSpan> spans = default, string baseColor = TerminalTheme.Text,
+        DocumentSearch? search = null, int line = 0)
     {
         clipped = false;
         if (width <= 0)
@@ -117,7 +135,11 @@ internal static class TerminalText
         // Include one more character to catch a combining mark at the right edge.
         var prefix = (int)Math.Min(text.Length, (long)offset + width + 1);
         var ascii = !text.AsSpan(0, prefix).ContainsAnyExceptInRange(' ', '~');
-        if (selectFrom < 0 && spans.IsEmpty && ascii)
+        var (start, columns) = map?.Start(text, offset) ?? default;
+        if (offset > 0 && ascii)
+            start = columns = Math.Min(offset, text.Length);
+        ReadOnlySpan<TextPosition> matches = search is { Count: > 0 } ? search.MatchesOnLine(line, start) : [];
+        if (selectFrom < 0 && spans.IsEmpty && matches.IsEmpty && ascii)
         {
             if (offset >= text.Length)
                 return "";
@@ -126,14 +148,11 @@ internal static class TerminalText
         }
 
         var result = new StringBuilder(Math.Min(width, text.Length));
-        var (start, columns) = map?.Start(text, offset) ?? default;
-        if (offset > 0 && ascii)
-            start = columns = Math.Min(offset, text.Length);
         var last = 0;
-        var highlighted = false;
+        var background = TerminalTheme.Background;
         var foreground = baseColor;
         var lastForeground = foreground;
-        var lastSelected = false;
+        var lastBackground = background;
         var ellipsis = false;
         if (start > 0 && !spans.IsEmpty)
         {
@@ -176,7 +195,7 @@ internal static class TerminalText
                 {
                     result.Length = last;
                     foreground = lastForeground;
-                    highlighted = lastSelected;
+                    background = lastBackground;
                 }
                 ellipsis = true;
                 break;
@@ -184,17 +203,25 @@ internal static class TerminalText
 
             last = result.Length;
             lastForeground = foreground;
-            lastSelected = highlighted;
+            lastBackground = background;
             while (!spans.IsEmpty && index >= spans[0].End)
                 spans = spans[1..];
             var color = !spans.IsEmpty && index >= spans[0].Start ? TerminalTheme.Foreground(spans[0].Kind) : baseColor;
             if (foreground != color)
                 result.Append(color);
             foreground = color;
-            var selected = index >= selectFrom && index < selectTo;
-            if (selected != highlighted)
-                result.Append(selected ? TerminalTheme.Selection : TerminalTheme.Background);
-            highlighted = selected;
+            var fill = index >= selectFrom && index < selectTo ? TerminalTheme.Selection : TerminalTheme.Background;
+            while (!matches.IsEmpty && matches[0].Column + search!.Query.Length <= index)
+                matches = matches[1..];
+            if (!matches.IsEmpty && matches[0].Column < index + length)
+            {
+                var active = search!.Current;
+                fill = active is { } hit && hit.Line == line && hit.Column < index + length && hit.Column + search.Query.Length > index
+                    ? TerminalTheme.CurrentMatch : TerminalTheme.Match;
+            }
+            if (fill != background)
+                result.Append(fill);
+            background = fill;
             result.Append(element);
         }
         if (foreground != baseColor)
@@ -202,9 +229,9 @@ internal static class TerminalText
         if (!clipped && selectTo > text.Length && columns - offset < width && columns >= offset)
         {
             result.Append(TerminalTheme.Selection).Append(' ');
-            highlighted = true;
+            background = TerminalTheme.Selection;
         }
-        if (highlighted)
+        if (background != TerminalTheme.Background)
             result.Append(TerminalTheme.Background);
         return ellipsis ? result.Append('…').ToString() : result.ToString();
     }

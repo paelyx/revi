@@ -13,6 +13,7 @@ public sealed partial class ReadingSession
     {
         if (CloseBlockedBy is not { SaveError: not null } tab)
             return false;
+        CloseSearch();
         CancelReveal();
         ClearPreview();
         if (ActiveTab != tab)
@@ -45,6 +46,7 @@ public sealed partial class ReadingSession
     {
         if (_close is not null || ConfirmReload || (!quit && targets.Length == 0))
             return false;
+        CloseSearch();
         CancelReveal();
         CloseBlockedBy = null;
         _close = new(targets, quit, AwaitingDecision: !Settings.AutoSave);
@@ -113,6 +115,7 @@ public sealed partial class ReadingSession
             var dirty = request.Targets.Where(t => t.IsModified || _writes.ContainsKey(t)).ToArray();
             if (dirty.Length > 0)
             {
+                CloseSearch();
                 ClosePrompt = dirty;
                 ContentVersion++;
                 return true;
@@ -141,6 +144,7 @@ public sealed partial class ReadingSession
 
         if (conflicts is not null)
         {
+            CloseSearch();
             ClosePrompt = conflicts;
             ConfirmCloseConflict = true;
             ContentVersion++;

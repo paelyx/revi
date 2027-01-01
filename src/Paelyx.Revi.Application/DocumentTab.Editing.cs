@@ -57,18 +57,14 @@ public sealed partial class DocumentTab
 
         if (column == 0)
             return Caret.Line == 0 ? Caret : new(Caret.Line - 1, lines[Caret.Line - 1].Length);
-        if (line[column - 1] <= '~' && (column == 1 || line[column - 2] <= '~'))
-            return new(Caret.Line, column - 1);
-        var checkpoints = column > 4096 ? _graphemes ??= new() : null;
-        var index = checkpoints?.Before(line, column) ?? 0;
-        while (true)
-        {
-            checkpoints?.Record(index);
-            var next = index + StringInfo.GetNextTextElementLength(line.AsSpan(index));
-            if (next >= column)
-                return new(Caret.Line, index);
-            index = next;
-        }
+        return GraphemeStart(new(Caret.Line, column - 1));
+    }
+
+    internal TextPosition GraphemeStart(TextPosition position)
+    {
+        var line = Content!.Lines[position.Line];
+        var checkpoints = position.Column >= 4096 ? _graphemes ??= new() : null;
+        return new(position.Line, TextElements.Start(line, position.Column, checkpoints));
     }
 
     public string SelectedText => Selection is { } range ? Extract(range.Start, range.End) : "";
@@ -128,24 +124,12 @@ public sealed partial class DocumentTab
         var before = new Position(Caret, Selection, Revision, bytes);
         var insertEnd = Splice(start, end, text, newBytes, ++_nextRevision);
         // Joining across a boundary can create a single grapheme, e.g. a ZWJ sequence.
-        var caret = SnapForward(insertEnd);
+        var caret = new TextPosition(insertEnd.Line, TextElements.SnapForward(Content!.Lines[insertEnd.Line], insertEnd.Column));
         var after = new Position(caret, null, _nextRevision, newBytes);
         (_undo ??= []).Push(new(start, end, removed, text, insertEnd, before, after));
         _redo?.Clear();
         Restore(after);
         return true;
-    }
-
-    private TextPosition SnapForward(TextPosition position)
-    {
-        var line = Content!.Lines[position.Line];
-        var column = position.Column;
-        if (column == 0 || column == line.Length || (line[column] < 128 && line[column - 1] < 128))
-            return position;
-        var offset = 0;
-        while (offset < column)
-            offset += StringInfo.GetNextTextElementLength(line.AsSpan(offset));
-        return new(position.Line, offset);
     }
 
     internal bool Undo(bool redo)

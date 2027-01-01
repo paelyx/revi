@@ -10,6 +10,8 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
 {
     private readonly AnsiFrame _frame = new();
     private readonly TerminalText.LineMap _lineMap = new();
+    private readonly TerminalText.LineMap _queryMap = new();
+    private bool _wasSearching;
     private (int X, int Y)? _cursor;
     private int _width;
     private int _height;
@@ -21,7 +23,7 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
     private long? _loadingAt;
     // Retain a bounded set of rendered rows for vertical movement and edits elsewhere on screen.
     private readonly record struct RenderedLine(int Index, int Digits, int Offset, int From, int To, string Text,
-        ImmutableArray<HighlightSpan> Spans, string BaseColor, string Output);
+        ImmutableArray<HighlightSpan> Spans, string BaseColor, long SearchId, int CurrentMatch, string Output);
     private RenderedLine[] _editorRows = [];
     private bool _hasContent;
     private bool _wasDialog;
@@ -106,7 +108,7 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             && (session.Preview is { Content: null }
                 || (session.Preview is null && session.ActiveTab is { Content: null }));
 
-        if (_hasContent && isPendingContent)
+        if (_hasContent && isPendingContent && !_wasSearching)
         {
             _loadingAt ??= now + 40;
             if (now < _loadingAt)
@@ -124,6 +126,11 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             DrawDialog(left + 2, right);
         else
             DrawContent(left + 2, right);
+        if (session.Search is { } search)
+            DrawSearch(search);
+        else if (_wasSearching && !resized)
+            DrawBottom(left, right);
+        _wasSearching = session.Search is not null;
         DrawStatus(width, height - 1);
         return _frame.Flush(_cursor);
     }
@@ -158,11 +165,40 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         };
     }
 
-    private void DrawBorder(int left, int right)
+    private void DrawSearch(DocumentSearch search)
+    {
+        var counter = search.Pending ? "…" : search.Failed ? "Failed" : $"{search.Number}/{search.Count}";
+        const string label = " Find ";
+        var width = _width - label.Length - counter.Length - 2;
+        var query = search.Query;
+        var caret = search.Caret;
+        if (query.Length > 0 && CharUnicodeInfo.GetUnicodeCategory(query, 0) is
+            UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark or UnicodeCategory.SpacingCombiningMark)
+        {
+            query = "◌" + query;
+            if (caret > 0)
+                caret++;
+        }
+        var cell = _queryMap.Cell(query, caret);
+        var size = TerminalText.CaretWidth(query, caret, cell);
+        var offset = Math.Max(0, cell + size - width);
+        var text = TerminalText.Slice(query, width, offset, out _, editor: true, map: _queryMap);
+        var row = _height - 2;
+        var color = search.Failed ? TerminalTheme.Error : TerminalTheme.Title;
+        _frame.Write(0, row, _width, $"{TerminalTheme.Directory}{label}{TerminalTheme.Text}{text}{color} {counter}");
+        _cursor = (label.Length + cell - offset, row);
+    }
+
+    private void DrawBottom(int left, int right)
     {
         var treeLine = new string('─', left);
         var codeLine = new string('─', right);
         _frame.Write(0, _height - 2, _width, $"{TerminalTheme.Frame}└{treeLine}┴{codeLine}┘");
+    }
+
+    private void DrawBorder(int left, int right)
+    {
+        DrawBottom(left, right);
         for (var y = 1; y <= Rows; y++)
         {
             _frame.Write(0, y, 1, TerminalTheme.Frame + "│");
@@ -482,11 +518,17 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         var hasDocument = session.DirectoryError is null && !session.IsLoadingDirectory && (preview is not null || tab is not null);
         var digits = Math.Max(2, lines.Count.ToString(CultureInfo.InvariantCulture).Length);
         var editor = session.Editor;
+        var search = session.Search;
+        var current = search?.Current;
+        var searchId = current is null ? 0 : search!.RequestId;
         if (editor is not null && lines.Count > 0)
         {
             var line = lines[editor.Caret.Line];
             var cell = _lineMap.Cell(line, editor.Caret.Column);
-            editor.FollowCaret(Rows, textWidth - digits - 2, cell, TerminalText.CaretWidth(line, editor.Caret.Column, cell));
+            var caretWidth = TerminalText.CaretWidth(line, editor.Caret.Column, cell);
+            if (current is { } match)
+                caretWidth = Math.Max(caretWidth, _lineMap.Cell(line, match.Column + search!.Query.Length) - cell);
+            editor.FollowCaret(Rows, textWidth - digits - 2, cell, caretWidth);
             _cursor = (x + 1 + digits + 2 + cell - editor.FirstColumn, 1 + editor.Caret.Line - editor.FirstLine);
         }
 
@@ -527,11 +569,12 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
                         if (_editorRows.Length == 0)
                             _editorRows = new RenderedLine[2 * Rows];
                         ref var cached = ref _editorRows[index % _editorRows.Length];
+                        var active = current is { } hit && hit.Line == index ? hit.Column : -1;
                         if (cached.Index != index || cached.Digits != digits || cached.Offset != session.FirstColumn
                             || cached.From != from || cached.To != to || cached.Text != source || cached.Spans != spans
-                            || cached.BaseColor != baseColor)
+                            || cached.BaseColor != baseColor || cached.SearchId != searchId || cached.CurrentMatch != active)
                         {
-                            cached = new(index, digits, session.FirstColumn, from, to, source, spans, baseColor,
+                            cached = new(index, digits, session.FirstColumn, from, to, source, spans, baseColor, searchId, active,
                                 FormatLine(source, index, textWidth, digits, from, to, true, spans, baseColor));
                         }
                         lineText = cached.Output;
@@ -548,7 +591,7 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
     {
         var number = (index + 1).ToString(CultureInfo.InvariantCulture).PadLeft(digits);
         var text = TerminalText.Slice(source, width - digits - 2, session.FirstColumn, out _, from, to, editor,
-            _lineMap, spans.AsSpan(), baseColor);
+            _lineMap, spans.AsSpan(), baseColor, session.Search, index);
         return $"{TerminalTheme.Muted}{number}  {baseColor}{text}";
     }
 
@@ -651,6 +694,9 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             }
         }
         var (hints, hintsSlotWidth) = SelectStatusHints(innerWidth);
+        if (session.Search is not null)
+            hints = hintsSlotWidth >= 50 ? "Enter/F3 Next   Shift+F3 Previous   Esc Close" :
+                hintsSlotWidth >= 18 ? "F3 Next  Esc Close" : "Esc Close";
         var path = session.Focus == SessionFocus.Document
             ? session.ActiveTab?.Path ?? session.Selected?.Path ?? session.Root
             : session.Selected?.Path ?? session.Root;
@@ -678,8 +724,9 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         const string treeFull = "↑↓ Move   Ctrl+↑↓ Branch   ←→ Fold   Space Preview   Enter Open   " +
             "Ctrl+Alt+←→ Tabs   Alt+W Close   Alt+X Close others   Alt+P Pin   Alt+F1 Reveal   Esc Back   Ctrl+Q Quit";
         const string treeMedium = "↑↓ Move   ←→ Fold   Space Preview   Enter Open   Alt+F1 Reveal   Ctrl+Q Quit";
-        const string docFull = "Alt+1 Tree   Alt+F1 Reveal   Ctrl+Alt+←→ Tabs   Alt+W Close   Alt+X Close others   Alt+P Pin   Ctrl+S Save   Ctrl+Z Undo   Ctrl+Shift+Z Redo   Ctrl+Q Quit";
-        const string docMedium = "Alt+1 Tree   Alt+F1 Reveal   Ctrl+Alt+←→ Tabs   Ctrl+S Save   Ctrl+Q Quit";
+        const string docFull = "Alt+1 Tree   Alt+F1 Reveal   Ctrl+Alt+←→ Tabs   Alt+W Close   Alt+X Close others   Alt+P Pin   " +
+            "Ctrl+F Find   Ctrl+S Save   Ctrl+Z Undo   Ctrl+Shift+Z Redo   Ctrl+Q Quit";
+        const string docMedium = "Alt+1 Tree   Alt+F1 Reveal   Ctrl+F Find   Ctrl+S Save   Ctrl+Q Quit";
         const string narrow = "Ctrl+Q Quit";
 
         var fullSlot = Math.Max(treeFull.Length, docFull.Length);

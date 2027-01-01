@@ -1,18 +1,27 @@
 namespace Paelyx.Revi.Application;
 
-// Each index tracks one kind of boundary (words or graphemes) in one immutable line.
+// Reserve at most one document's worth of long lines, regardless of visit order.
+// At one checkpoint per 256 UTF-16 units this bounds both the lists and their keys.
 internal sealed class LineCheckpoints
 {
-    private string? _line;
-    private readonly List<int> _starts = [];
+    private readonly Dictionary<string, List<int>> _lines = new(ReferenceEqualityComparer.Instance);
+    private int _indexedLength;
+    private List<int> _starts = [];
 
     public int Before(string line, int column)
     {
-        if (!ReferenceEquals(line, _line))
+        if (!_lines.TryGetValue(line, out var starts))
         {
-            _line = line;
-            _starts.Clear();
+            if (line.Length > FilePreview.MaxBytes - _indexedLength)
+            {
+                _lines.Clear();
+                _indexedLength = 0;
+            }
+            starts = [];
+            _lines.Add(line, starts);
+            _indexedLength += line.Length;
         }
+        _starts = starts;
         var index = _starts.BinarySearch(column);
         var before = index < 0 ? ~index : index;
         return before > 0 ? _starts[before - 1] : 0;
