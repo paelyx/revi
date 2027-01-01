@@ -77,6 +77,8 @@ Editing the query leaves the document's undo history intact.
 
 Ctrl+C copies a visible document selection while Find is open. If a reload finishes while
 you type, Find keeps the query and its cursor position and searches the reloaded text.
+If a tab is waiting for a save before closing, opening Find in that tab cancels the close
+request. The save continues. Other tabs can still close in the background.
 
 ## C# highlighting
 

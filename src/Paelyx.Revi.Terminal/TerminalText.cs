@@ -8,39 +8,39 @@ namespace Paelyx.Revi.Terminal;
 internal static class TerminalText
 {
     // Both caret placement and clipping can resume at the same grapheme boundary.
-    // Keep both sides of a jump so Slice can also repaint the previous match.
+    // Charge the full length of each immutable line against one document's budget.
+    // This leaves room for every long line even when Find cycles through them all.
     internal sealed class LineMap
     {
         private sealed class Index
         {
-            public string? Line { get; set; }
             public List<int> Columns { get; } = [0];
             public List<int> Cells { get; } = [0];
         }
 
-        private Index _current = new();
-        private Index _previous = new();
+        private readonly Dictionary<string, Index> _lines = new(ReferenceEqualityComparer.Instance);
+        private int _indexedLength;
 
         public int Cell(string text, int column)
         {
-            if (column < 4096)
+            if (column < 4096 || text.Length > FilePreview.MaxBytes)
                 return TerminalText.Cell(text, column);
 
-            if (!ReferenceEquals(_current.Line, text))
+            if (!_lines.TryGetValue(text, out var map))
             {
-                (_current, _previous) = (_previous, _current);
-                if (!ReferenceEquals(_current.Line, text))
+                if (IsAsciiPrefix(text, column))
+                    return column;
+                if (text.Length > FilePreview.MaxBytes - _indexedLength)
                 {
-                    _current.Line = text;
-                    _current.Columns.RemoveRange(1, _current.Columns.Count - 1);
-                    _current.Cells.RemoveRange(1, _current.Cells.Count - 1);
+                    _lines.Clear();
+                    _indexedLength = 0;
                 }
+                map = new();
+                _lines.Add(text, map);
+                _indexedLength += text.Length;
             }
-            var columns = _current.Columns;
-            var positions = _current.Cells;
-            if (columns.Count == 1 && IsAsciiPrefix(text, column))
-                return column;
-
+            var columns = map.Columns;
+            var positions = map.Cells;
             var index = Floor(columns, column);
             var i = columns[index];
             var cells = positions[index];
@@ -60,8 +60,7 @@ internal static class TerminalText
 
         public (int Column, int Cell) Start(string text, int offset)
         {
-            var map = ReferenceEquals(text, _current.Line) ? _current : _previous;
-            if (!ReferenceEquals(text, map.Line) || map.Cells.Count == 1)
+            if (text.Length < 4096 || !_lines.TryGetValue(text, out var map))
                 return default;
             var index = Floor(map.Cells, offset);
             return (map.Columns[index], map.Cells[index]);

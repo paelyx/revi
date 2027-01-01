@@ -56,13 +56,15 @@ public sealed class TerminalTextTests
     }
 
     [Fact]
-    public void LineMap_KeepsBothLongLinesForClippingAndIgnoresReplacedText()
+    public void LineMap_KeepsLongLinesForClippingAndIgnoresReplacedText()
     {
         var map = new TerminalText.LineMap();
         var first = new string('я', 5000) + "hit";
         var second = new string('界', 5000) + "hit";
+        var third = new string('ж', 5000) + "hit";
         Assert.Equal(5000, map.Cell(first, 5000));
         Assert.Equal(10000, map.Cell(second, 5000));
+        Assert.Equal(5000, map.Cell(third, 5000));
 
         Assert.InRange(map.Start(first, 4999).Column, 4744, 4999);
         Assert.Equal("яhit", TerminalText.Slice(first, 4, 4999, out _, editor: true, map: map));
@@ -72,7 +74,24 @@ public sealed class TerminalTextTests
         var edited = "界" + first[1..];
         Assert.Equal(default, map.Start(edited, 4999));
         Assert.Equal(5001, map.Cell(edited, 5000));
-        Assert.Equal(default, map.Start(second, 9998));
+        Assert.InRange(map.Start(third, 4999).Column, 4744, 4999);
+        Assert.InRange(map.Start(second, 9998).Column, 4744, 4999);
+    }
+
+    [Fact]
+    public void LineMap_ReleasesEarlierLinesWhenTheirCombinedLengthExceedsOneDocument()
+    {
+        var map = new TerminalText.LineMap();
+        var first = new string('я', FilePreview.MaxBytes / 2);
+        var second = new string('ю', FilePreview.MaxBytes / 2);
+        var third = new string('ж', 5000);
+        map.Cell(first, 4096);
+        map.Cell(second, 4096);
+        Assert.Equal((4096, 4096), map.Start(first, 4096));
+        map.Cell(third, 4096);
+
+        Assert.Equal(default, map.Start(first, 4096));
+        Assert.Equal((4096, 4096), map.Start(third, 4096));
     }
 
     [Fact]

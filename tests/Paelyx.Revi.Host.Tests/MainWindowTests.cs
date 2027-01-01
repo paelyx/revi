@@ -1672,6 +1672,50 @@ public sealed class MainWindowTests
         Assert.Equal(view, session.Editor.CaptureView());
     }
 
+    [Theory]
+    [InlineData(ConsoleKey.W, ConsoleModifiers.Alt, true)]
+    [InlineData(ConsoleKey.W, ConsoleModifiers.Alt, false)]
+    [InlineData(ConsoleKey.Q, ConsoleModifiers.Control, true)]
+    public void Find_WhileClosingActiveTab_KeepsTheQueryInThatTabWhenItsSaveFinishes(
+        ConsoleKey close, ConsoleModifiers modifiers, bool autoSave)
+    {
+        var data = new Builder().WithFile("a", "old").WithFile("b", "");
+        var writer = new DelayedWriter();
+        using var session = new ReadingSession(".", data, writer, new(autoSave), writer);
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.DownArrow));
+        window.Handle(Key(ConsoleKey.Enter));
+        session.UpdateReads();
+        var owner = session.Editor!;
+        session.Insert("local");
+        if (!autoSave)
+            Assert.True(window.Handle(Key(ConsoleKey.S, ConsoleModifiers.Control)));
+        Assert.True(window.Handle(Key(close, modifiers)));
+        Assert.Equal(["b"], writer.Paths);
+
+        Assert.True(window.Handle(Key(ConsoleKey.F, ConsoleModifiers.Control)));
+        window.Handle(new('h', ConsoleKey.H, false, false, false));
+        Assert.Contains(TerminalTheme.Text + "h", window.Render(80, 8));
+        writer.Pending.SetResult(new("saved"));
+        session.UpdateReads();
+        window.Handle(new('i', ConsoleKey.I, false, false, false));
+        window.Handle(new('t', ConsoleKey.T, false, false, false));
+        writer.Milliseconds += 1000;
+        session.UpdateReads();
+
+        Assert.False(session.ShouldQuit);
+        Assert.Same(owner, session.Editor);
+        Assert.Equal("hit", session.Search!.Query);
+        Assert.Equal("local", owner.Content!.Lines[0]);
+        Assert.False(owner.IsModified);
+        Assert.Equal("old", session.Tabs[0].Content!.Lines[0]);
+        Assert.False(session.Tabs[0].IsModified);
+        Assert.Equal(["b"], writer.Paths);
+        Assert.True(window.Handle(Key(ConsoleKey.W, ConsoleModifiers.Alt)));
+        Assert.Equal("a", Assert.Single(session.Tabs).Name);
+    }
+
     [Fact]
     public void Find_WhileClosingOtherTabs_TypingNeverEditsOrSavesTheActiveFile()
     {

@@ -3022,6 +3022,29 @@ public sealed class ReadingSessionTests
     }
 
     [Fact]
+    public void GraphemeCheckpoints_ReuseEachLongLineAcrossForwardAndReverseJumps()
+    {
+        var checkpoints = new LineCheckpoints();
+        var lines = new[]
+        {
+            new string('я', 5000) + "hit",
+            string.Concat(Enumerable.Repeat("e\u0301", 2500)) + "hit",
+            string.Concat(Enumerable.Repeat("👩‍💻", 1000)) + "hit"
+        };
+        foreach (var line in lines)
+            Assert.Equal(5000, TextElements.Start(line, 5000, checkpoints));
+
+        foreach (var index in new[] { 0, 1, 2, 1, 0 })
+        {
+            var line = lines[index];
+            var start = checkpoints.Before(line, 5000);
+            Assert.InRange(start, 4700, 4999);
+            Assert.Equal(start, TextElements.Start(line, start));
+        }
+        Assert.Equal(0, checkpoints.Before("界" + lines[0], 5000));
+    }
+
+    [Fact]
     public async Task Search_WrapsAndRestartsEachQueryAtOriginalCaret()
     {
         var data = new Builder().WithFiles("a");

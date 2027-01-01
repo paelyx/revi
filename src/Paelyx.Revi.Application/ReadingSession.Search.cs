@@ -17,6 +17,9 @@ public sealed partial class ReadingSession
             || Editor is not { Content.Error: null } tab)
             return false;
 
+        // A pending save can finish between keystrokes. Keep Find's owner open.
+        if (_close?.Targets.Contains(tab) == true)
+            CancelClose();
         CancelReveal();
         Search = new(tab);
         RequestSearch(Search);
