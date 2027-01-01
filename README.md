@@ -40,7 +40,7 @@ Pass a subdirectory or a file to open it directly.
 | Alt+W | Close the active tab, including a pinned tab. Select its right neighbor if possible |
 | Alt+X | Close the other unpinned tabs. Both close commands are disabled during preview |
 | Esc | Dismiss any preview in the tree and return focus to the active document |
-| PgUp / PgDn | Page through the file tree when focused there, or scroll the document by one page |
+| PgUp / PgDn | Move one page in the file tree or Git Changes, or scroll the document by one page |
 | Home / End | Move to the start or end of the line |
 | Shift + arrows, Home, End or paging keys | Extend or shrink a selection |
 | Enter / Tab | Insert a line break or a tab in the editor |
@@ -155,14 +155,15 @@ whole worktree, even when you started in a subdirectory or opened a file directl
 its original root. Use Alt+1 to return to it or Alt+F1 to reveal an open file under that root.
 Both lists remember their selection, scroll position and expanded groups.
 
-Use ↑ and ↓ to move. Press ← to reach a group heading or collapse it. Press → to expand a group
+Use ↑ and ↓ to move, or PgUp and PgDn to move by a page of visible rows, including group headings.
+Press ← to reach a group heading or collapse it. Press → to expand a group
 or enter its first row. F4 opens the working file, including unsaved edits in an existing tab.
 Deleted files stay in the list and cannot be recreated with F4. Space leaves the list and any
 tree preview unchanged. Esc returns to the previous context.
 
-The first status position shows the index and the second shows the working tree. A dot means
-unchanged. For example, `M·` is staged, `·M` is modified on disk and `MM` has both kinds of changes.
-`A` means added, `D` deleted, `R` renamed, `?` untracked and `!` a conflict. Renames show both paths.
+Blue names indicate modified files and green names indicate added files. The selected path in the
+footer shows the same color. Other markers include `D` for deleted, `R` for renamed, `?` for untracked
+and `!` for a conflict. Renames show both paths.
 Ignored paths appear dim in the tree and stay out of the list. A separate `*` marks unsaved edits
 on a listed file. Edits in memory alone never add a row.
 

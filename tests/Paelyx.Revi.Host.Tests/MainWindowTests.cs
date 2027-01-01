@@ -2001,9 +2001,9 @@ public sealed class MainWindowTests
         var frame = window.Render(140, 10);
         Assert.Contains("Git Changes   Alt+2", frame);
         Assert.Contains("▾ Changes (1)", frame);
-        Assert.Contains(TerminalTheme.Cursor.Start + " MM  a.txt", frame);
+        Assert.Contains(TerminalTheme.Cursor.Start + "   a.txt", frame);
         Assert.Contains("F4 Edit", frame);
-        Assert.Contains("src/a.txt", frame);
+        Assert.Contains(TerminalTheme.GitColor('M') + "src/a.txt", frame);
         Assert.False(window.Handle(Key(ConsoleKey.Spacebar)));
         Assert.Same(preview, session.Preview);
         git.Fail();
@@ -2039,15 +2039,78 @@ public sealed class MainWindowTests
         window.Handle(Key(ConsoleKey.F, ConsoleModifiers.Control));
         window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
         Assert.Null(session.Search);
-        Assert.Contains("·M *a.txt", window.Render(140, 8));
+        Assert.Contains(TerminalTheme.Cursor.Start + "  *a.txt", window.Render(140, 8));
         window.Handle(Key(ConsoleKey.F4));
         session.UpdateReads();
-        Assert.Contains(TerminalTheme.InactiveCursor.Start + " ·M *a.txt", window.Render(140, 8));
+        Assert.Contains(TerminalTheme.InactiveCursor.Start + "  *a.txt", window.Render(140, 8));
         Assert.Same(Assert.Single(session.Tabs), session.Editor);
         window.Handle(Key(ConsoleKey.F1, ConsoleModifiers.Alt));
         session.UpdateReads();
         Assert.False(session.ShowingChanges);
         Assert.Contains("Space Preview", window.Render(140, 8));
+    }
+
+    [Fact]
+    public void Changes_PageKeysMoveByVisibleRowsAndRespectCollapsedGroupsAndResize()
+    {
+        var git = new ControlledGit();
+        using var session = new ReadingSession(".", new Builder().WithFile("doc", "body"), git: git);
+        session.UpdateReads();
+        git.Finish("", new("a", 'A', '.'), new("b", '.', 'M'), new("c", '.', '?'), new("d", '.', '?'), new("e", '.', '?'));
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Spacebar));
+        var preview = session.Preview;
+        window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+        window.Render(140, 7);
+
+        // Three list rows fit below the branch, including the Unversioned Files heading.
+        Assert.True(window.Handle(Key(ConsoleKey.PageDown)));
+        Assert.Equal("c", session.Changes.Selected!.Change.Path);
+        Assert.DoesNotContain("body", window.Render(140, 7));
+        Assert.True(window.Handle(Key(ConsoleKey.PageDown)));
+        Assert.Equal("e", session.Changes.Selected!.Change.Path);
+        Assert.False(window.Handle(Key(ConsoleKey.PageDown)));
+        Assert.True(window.Handle(Key(ConsoleKey.PageUp)));
+        Assert.Equal(GitGroup.Unversioned, session.Changes.Row(session.Changes.SelectedIndex).Group);
+        Assert.Null(session.Changes.Selected);
+        window.Handle(Key(ConsoleKey.LeftArrow));
+        Assert.True(window.Handle(Key(ConsoleKey.PageUp)));
+        Assert.Equal(0, session.Changes.SelectedIndex);
+        Assert.False(window.Handle(Key(ConsoleKey.PageUp)));
+
+        window.Render(140, 4);
+        Assert.True(window.Handle(Key(ConsoleKey.PageDown)));
+        Assert.Equal("a", session.Changes.Selected!.Change.Path);
+        window.Render(140, 10);
+        Assert.True(window.Handle(Key(ConsoleKey.PageDown)));
+        Assert.Equal(3, session.Changes.SelectedIndex);
+        Assert.Null(session.Changes.Selected);
+        Assert.Same(preview, session.Preview);
+        Assert.Equal("doc", session.Selected!.Name);
+    }
+
+    [Fact]
+    public void Changes_UsesColorForAddedAndModifiedFilesAndKeepsOtherMarkers()
+    {
+        var git = new ControlledGit();
+        using var session = new ReadingSession(".", new Builder(), git: git);
+        session.UpdateReads();
+        git.Finish("", new("added", 'A', '.'), new("changed", '.', 'M'), new("deleted", '.', 'D'),
+            new("new", 'R', 'M', "old"), new("untracked", '.', '?'), new("conflict", 'A', 'A', Conflict: true));
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+        var frame = window.Render(140, 16);
+        Assert.Contains(TerminalTheme.Cursor.Start + "   added", frame);
+        Assert.Contains(TerminalTheme.GitColor('A') + "added", frame);
+        Assert.Contains(TerminalTheme.GitColor('M') + "    changed", frame);
+        Assert.Contains(" D deleted", frame);
+        Assert.Contains("R  old → new", frame);
+        Assert.Contains("? untracked", frame);
+        Assert.Contains("!  conflict", frame);
+        window.Handle(Key(ConsoleKey.DownArrow));
+        Assert.Contains(TerminalTheme.GitColor('A') + "    added", window.Render(140, 16));
     }
 
     [Fact]

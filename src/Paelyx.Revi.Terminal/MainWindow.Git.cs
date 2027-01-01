@@ -5,11 +5,15 @@ namespace Paelyx.Revi.Terminal;
 internal sealed partial class MainWindow
 {
     private int _changesFirst;
+    private int ChangesHeaderRows => session.Changes.Snapshot is not null && Rows > 1 ? 1 : 0;
+    private int ChangesPageSize => Rows - ChangesHeaderRows;
 
     private bool HandleChanges(ConsoleKeyInfo key) => key.Modifiers == 0 && key.Key switch
     {
         ConsoleKey.UpArrow => session.MoveChange(-1),
         ConsoleKey.DownArrow => session.MoveChange(1),
+        ConsoleKey.PageUp => session.MoveChange(-ChangesPageSize),
+        ConsoleKey.PageDown => session.MoveChange(ChangesPageSize),
         ConsoleKey.LeftArrow => session.NavigateChange(false),
         ConsoleKey.RightArrow => session.NavigateChange(true),
         ConsoleKey.F4 => session.OpenChange(),
@@ -58,8 +62,8 @@ internal sealed partial class MainWindow
         var style = focused ? TerminalTheme.Directory : TerminalTheme.Title;
         _frame.Write(0, 0, width + 2, $"{TerminalTheme.Frame}┌{Title(title, width, style)}┬");
 
-        var header = 0;
-        if (list.Snapshot is { } snapshot && Rows > 1)
+        var header = ChangesHeaderRows;
+        if (header != 0 && list.Snapshot is { } snapshot)
         {
             var branch = snapshot.Branch ?? $"HEAD detached at {snapshot.Head?[..Math.Min(8, snapshot.Head.Length)]}";
             if (snapshot.Head is null)
@@ -67,10 +71,10 @@ internal sealed partial class MainWindow
             if (list.IsStale)
                 branch = ChangesMessage() + "  " + branch;
             var color = list.IsStale ? TerminalTheme.Error : TerminalTheme.Muted;
-            _frame.Write(1, ++header, width, color + TerminalText.Clip(" " + branch, width));
+            _frame.Write(1, 1, width, color + TerminalText.Clip(" " + branch, width));
         }
 
-        var height = Rows - header;
+        var height = ChangesPageSize;
         var selected = Math.Max(0, list.SelectedIndex);
         _changesFirst = Math.Clamp(_changesFirst, Math.Max(0, selected - height + 1), selected);
         _changesFirst = Math.Min(_changesFirst, Math.Max(0, list.RowCount - height));
@@ -104,8 +108,8 @@ internal sealed partial class MainWindow
         else
         {
             var change = file.Change;
-            var marker = change.Conflict ? "! " : $"{change.Index}{change.WorkTree}".Replace('.', '·');
-            var prefix = $" {marker} {(session.IsModified(file.FullPath) ? '*' : ' ')}";
+            var marker = change.Conflict ? "! " : $"{StatusLetter(change.Index)}{StatusLetter(change.WorkTree)}";
+            var prefix = marker + (session.IsModified(file.FullPath) ? '*' : ' ');
             text = prefix + TerminalText.ClipPath(file.Label, cells - prefix.Length);
             color = TerminalTheme.GitColor(change.Marker);
         }
@@ -115,4 +119,6 @@ internal sealed partial class MainWindow
         var cursor = focused ? TerminalTheme.Cursor : TerminalTheme.InactiveCursor;
         return cursor.Start + text + new string(' ', Math.Max(0, cells - TerminalText.Cell(text, text.Length))) + cursor.End;
     }
+
+    private static char StatusLetter(char status) => status is '.' or 'M' or 'A' ? ' ' : status;
 }

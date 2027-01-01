@@ -727,6 +727,8 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             _ => "Reveal failed."
         };
         var style = status is null ? TerminalTheme.Text : TerminalTheme.Error;
+        if (status is null && session.Focus == SessionFocus.Changes && session.Changes.Selected is { } selected)
+            style = TerminalTheme.GitColor(selected.Change.Marker);
         var text = status is null && session.Focus == SessionFocus.Changes
             ? TerminalText.ClipPath(path, pathWidth) : TerminalText.Clip(status ?? path, pathWidth);
         _frame.Write(1, y, pathWidth, style + text);
