@@ -91,10 +91,14 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             _hasContent = false;
         }
 
-        if (resized || _renderedTreeVersion != session.TreeVersion)
+        if (resized || _renderedTreeVersion != session.TreeVersion
+            || (session.ShowingChanges && _renderedContentVersion != session.ContentVersion))
         {
             _renderedTreeVersion = session.TreeVersion;
-            DrawTree(left);
+            if (session.ShowingChanges)
+                DrawChanges(left);
+            else
+                DrawTree(left);
             DrawStatus(width, height - 1);
         }
 
@@ -278,6 +282,8 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             }
 
             var baseStyle = node.Entry.IsDirectory ? TerminalTheme.Directory : TerminalTheme.Text;
+            if (!node.IsExpanded && session.Changes.Snapshot is { } snapshot)
+                baseStyle = TerminalTheme.GitColor(snapshot.Marker(node.Entry.Path), baseStyle);
             var mainText = TerminalText.Clip(" " + indent + marker + node.Entry.Name, width);
             if (suffix.Length == 0)
             {
@@ -659,6 +665,13 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         }
         if (session.Editor?.Content?.ReadOnlyReason is { } reason)
             return reason == ReadError.AccessDenied ? "Read-only. No write access." : "Read-only. Editing requires UTF-8.";
+        if (session.OpenError is { } openError)
+            return openError switch
+            {
+                ReadError.NotFound => "Working file not found.",
+                ReadError.AccessDenied => "Access denied.",
+                _ => "Cannot open working file."
+            };
         return session.Settings.Warning;
     }
 
@@ -694,11 +707,14 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             }
         }
         var (hints, hintsSlotWidth) = SelectStatusHints(innerWidth);
+        if (session.Focus == SessionFocus.Changes)
+            hints = ChangesHints(hintsSlotWidth);
         if (session.Search is not null)
             hints = hintsSlotWidth >= 50 ? "Enter/F3 Next   Shift+F3 Previous   Esc Close" :
                 hintsSlotWidth >= 18 ? "F3 Next  Esc Close" : "Esc Close";
         var path = session.Focus == SessionFocus.Document
             ? session.ActiveTab?.Path ?? session.Selected?.Path ?? session.Root
+            : session.Focus == SessionFocus.Changes ? ChangesPath()
             : session.Selected?.Path ?? session.Root;
 
         var pathWidth = Math.Max(0, innerWidth - hintsSlotWidth - 2);
@@ -711,7 +727,9 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             _ => "Reveal failed."
         };
         var style = status is null ? TerminalTheme.Text : TerminalTheme.Error;
-        _frame.Write(1, y, pathWidth, style + TerminalText.Clip(status ?? path, pathWidth));
+        var text = status is null && session.Focus == SessionFocus.Changes
+            ? TerminalText.ClipPath(path, pathWidth) : TerminalText.Clip(status ?? path, pathWidth);
+        _frame.Write(1, y, pathWidth, style + text);
 
         var paddedHints = hints.Length < hintsSlotWidth
             ? new string(' ', hintsSlotWidth - hints.Length) + hints
@@ -721,11 +739,11 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
 
     private (string Hints, int SlotWidth) SelectStatusHints(int innerWidth)
     {
-        const string treeFull = "↑↓ Move   Ctrl+↑↓ Branch   ←→ Fold   Space Preview   Enter Open   " +
+        const string treeFull = "↑↓ Move   Ctrl+↑↓ Branch   ←→ Fold   Space Preview   Enter Open   Alt+2 Changes   " +
             "Ctrl+Alt+←→ Tabs   Alt+W Close   Alt+X Close others   Alt+P Pin   Alt+F1 Reveal   Esc Back   Ctrl+Q Quit";
         const string treeMedium = "↑↓ Move   ←→ Fold   Space Preview   Enter Open   Alt+F1 Reveal   Ctrl+Q Quit";
-        const string docFull = "Alt+1 Tree   Alt+F1 Reveal   Ctrl+Alt+←→ Tabs   Alt+W Close   Alt+X Close others   Alt+P Pin   " +
-            "Ctrl+F Find   Ctrl+S Save   Ctrl+Z Undo   Ctrl+Shift+Z Redo   Ctrl+Q Quit";
+        const string docFull = "Alt+1 Tree   Alt+2 Changes   Alt+F1 Reveal   Ctrl+Alt+←→ Tabs   Alt+W Close   Alt+X Close others   " +
+            "Alt+P Pin   Ctrl+F Find   Ctrl+S Save   Ctrl+Z Undo   Ctrl+Shift+Z Redo   Ctrl+Q Quit";
         const string docMedium = "Alt+1 Tree   Alt+F1 Reveal   Ctrl+F Find   Ctrl+S Save   Ctrl+Q Quit";
         const string narrow = "Ctrl+Q Quit";
 

@@ -20,7 +20,7 @@ public sealed partial class ReadingSession : IDisposable
     private bool _disposed;
 
     public ReadingSession(string startPath, IProjectReader reader, IFileWriter? writer = null,
-        EditorSettings? settings = null, TimeProvider? clock = null, ISyntaxHighlighter? highlighter = null)
+        EditorSettings? settings = null, TimeProvider? clock = null, ISyntaxHighlighter? highlighter = null, IGitStatusReader? git = null)
     {
         ArgumentNullException.ThrowIfNull(reader);
         _reader = reader;
@@ -29,6 +29,9 @@ public sealed partial class ReadingSession : IDisposable
         Settings = settings ?? new EditorSettings();
         _clock = clock ?? TimeProvider.System;
         Root = startPath;
+        _git = git;
+        if (git is not null)
+            git.Changed += SignalGit;
 
         var cts = new CancellationTokenSource();
         _rootRead = new RootDirectoryRead(reader.ReadDirectoryAsync(startPath, cts.Token), cts);
@@ -124,7 +127,8 @@ public sealed partial class ReadingSession : IDisposable
                     if (index >= 0)
                     {
                         SelectedIndex = index;
-                        OpenTabForNode(_treeRows[index], reusePreview: null);
+                        var node = _treeRows[index];
+                        OpenTab(node.Entry.Name, node.Entry.Path, node.RelativePath, reusePreview: null);
                     }
                     else if (listing.RequestedFile is not null)
                     {
@@ -134,7 +138,10 @@ public sealed partial class ReadingSession : IDisposable
                     {
                         SelectedIndex = 0;
                     }
+                    RefreshGit();
                 }
+                if (DirectoryError is not null && ShowingChanges)
+                    Changes.Apply(new(GitState.Failed));
 
                 TreeVersion++;
                 ContentVersion++;
@@ -283,6 +290,8 @@ public sealed partial class ReadingSession : IDisposable
             changed = true;
         }
 
+        changed |= UpdateGit();
+        changed |= FinishOpen();
         changed |= UpdateHighlight();
         changed |= UpdateSearch();
         return changed;
@@ -290,6 +299,7 @@ public sealed partial class ReadingSession : IDisposable
 
     public bool RevealActiveFile()
     {
+        CancelOpen();
         if (ActiveTab is not { } tab)
             return false;
 
@@ -574,6 +584,7 @@ public sealed partial class ReadingSession : IDisposable
         if (ClearPreview() || Focus != SessionFocus.Tree)
             ContentVersion++;
         SelectedIndex = target.RowIndex;
+        ShowingChanges = false;
         Focus = SessionFocus.Tree;
         TreeVersion++;
     }
@@ -633,12 +644,14 @@ public sealed partial class ReadingSession : IDisposable
 
     public bool FocusTree()
     {
+        CancelOpen();
         CancelReveal();
         if (Focus == SessionFocus.Tree)
             return false;
 
         CloseSearch();
         Flush(ActiveTab);
+        ShowingChanges = false;
         Focus = SessionFocus.Tree;
         TreeVersion++;
         ContentVersion++;
@@ -813,12 +826,17 @@ public sealed partial class ReadingSession : IDisposable
         if (node.Entry.IsDirectory)
             return node.IsExpanded ? CollapseOrMoveToParent() : ExpandOrEnterSelected();
 
+        return OpenDocument(node.Entry.Name, node.Entry.Path, node.RelativePath);
+    }
+
+    private bool OpenDocument(string name, string path, string relativePath)
+    {
         if (_close is not null)
             return false;
-        if (ActiveTab?.Path != node.Entry.Path)
+        if (ActiveTab?.Path != path)
             Flush(ActiveTab);
         // Transfer ownership of a ready preview before releasing its cache.
-        OpenTabForNode(node, Preview);
+        OpenTab(name, path, relativePath, Preview);
         ClearPreview();
         Focus = SessionFocus.Document;
         TreeVersion++;
@@ -828,6 +846,7 @@ public sealed partial class ReadingSession : IDisposable
 
     public bool SwitchTab(int direction)
     {
+        CancelOpen();
         CancelReveal();
         if (direction == 0 || _tabs.Count <= 1 || ActiveTab is null)
             return false;
@@ -873,6 +892,10 @@ public sealed partial class ReadingSession : IDisposable
             return;
 
         _disposed = true;
+        if (_git is not null)
+            _git.Changed -= SignalGit;
+        CancelAndDispose(_gitLifetime);
+        CancelOpen();
         CancelSearch();
         _searchWork?.Cancellation.Dispose();
         _searchWork = null;
@@ -905,25 +928,21 @@ public sealed partial class ReadingSession : IDisposable
         _pendingDirty = false;
     }
 
-    private void OpenTabForNode(TreeNode node, DocumentPreview? reusePreview)
+    private void OpenTab(string name, string path, string relativePath, DocumentPreview? reusePreview)
     {
-        var existing = FindTab(node.Entry.Path);
+        var existing = FindTab(path);
         if (existing is not null)
         {
             ActiveTab = existing;
             return;
         }
 
-        var tab = new DocumentTab(
-            node.Entry.Name,
-            node.Entry.Path,
-            node.RelativePath,
-            BumpContentVersion);
+        var tab = new DocumentTab(name, path, relativePath, BumpContentVersion);
         _tabs.Add(tab);
         ActiveTab = tab;
 
         if (reusePreview?.Snapshot is { Content.Error: null } ready
-            && string.Equals(reusePreview.Path, node.Entry.Path, StringComparison.Ordinal))
+            && string.Equals(reusePreview.Path, path, StringComparison.Ordinal))
         {
             tab.ApplyRead(ready.Content, ready.DocumentId);
             return;
@@ -1097,7 +1116,10 @@ public sealed partial class ReadingSession : IDisposable
     {
         var check = _reveal?.Check;
         var refresh = _reveal?.Refresh;
+        var git = _gitDelay ?? _gitRead;
         var count = (check is not null ? 1 : 0)
+            + (git is null ? 0 : 1)
+            + (_openCheck is null ? 0 : 1)
             + (refresh is not null ? 1 : 0)
             + (_rootRead is not null ? 1 : 0)
             + (_previewRead is not null ? 1 : 0)
@@ -1111,6 +1133,10 @@ public sealed partial class ReadingSession : IDisposable
 
         if (count == 1)
         {
+            if (git is not null)
+                return git;
+            if (_openCheck is not null)
+                return _openCheck.Task;
             if (_searchWork is not null)
                 return _searchWork.Task;
             if (_highlight is not null)
@@ -1132,6 +1158,10 @@ public sealed partial class ReadingSession : IDisposable
 
         var tasks = new Task[count];
         var index = 0;
+        if (git is not null)
+            tasks[index++] = git;
+        if (_openCheck is not null)
+            tasks[index++] = _openCheck.Task;
         if (_searchWork is not null)
             tasks[index++] = _searchWork.Task;
         if (_highlight is not null)

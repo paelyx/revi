@@ -20,7 +20,7 @@ public static class TerminalApp
             console.Write(window.Render(width, height, Environment.TickCount64, changed));
             var delay = window.NextRefresh(Environment.TickCount64);
             var save = session.NextSaveDelay;
-            console.Wait(session.PendingRead, delay < 0 ? save : save < 0 ? delay : Math.Min(delay, save));
+            console.Wait(session.PendingRead, session.GitSignal, delay < 0 ? save : save < 0 ? delay : Math.Min(delay, save));
         }
     }
 }

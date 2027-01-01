@@ -1984,6 +1984,137 @@ public sealed class MainWindowTests
         Assert.True(session.Editor.IsModified);
     }
 
+    [Fact]
+    public void Changes_KeysFocusAndResize_PreservePreviewAndUpdateOnlyLeftPane()
+    {
+        var data = new Builder().WithDirectory("src").WithFile("a.txt", "document body");
+        var git = new ControlledGit();
+        using var session = new ReadingSession(".", data, git: git);
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        git.Finish("", new GitChange("src/a.txt", 'M', 'M'));
+        session.UpdateReads();
+        Assert.Contains(TerminalTheme.GitColor('M') + " ▸ src", window.Render(140, 10));
+        window.Handle(Key(ConsoleKey.Spacebar));
+        var preview = session.Preview;
+        window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+        var frame = window.Render(140, 10);
+        Assert.Contains("Git Changes   Alt+2", frame);
+        Assert.Contains("▾ Changes (1)", frame);
+        Assert.Contains(TerminalTheme.Cursor.Start + " MM  a.txt", frame);
+        Assert.Contains("F4 Edit", frame);
+        Assert.Contains("src/a.txt", frame);
+        Assert.False(window.Handle(Key(ConsoleKey.Spacebar)));
+        Assert.Same(preview, session.Preview);
+        git.Fail();
+        session.UpdateReads();
+        var stale = window.Render(140, 10);
+        Assert.Contains("Stale", stale);
+        Assert.DoesNotContain("document body", stale);
+        window.Handle(Key(ConsoleKey.LeftArrow));
+        Assert.Contains(TerminalTheme.Cursor.Start + "▾ Changes", window.Render(140, 10));
+        window.Handle(Key(ConsoleKey.LeftArrow));
+        Assert.Contains("▸ Changes", window.Render(140, 10));
+        window.Handle(Key(ConsoleKey.RightArrow));
+        window.Handle(Key(ConsoleKey.RightArrow));
+        Assert.Contains(TerminalTheme.Cursor.Start, window.Render(32, 4));
+        window.Handle(Key(ConsoleKey.Escape));
+        Assert.Same(preview, session.Preview);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Contains("Space Preview", window.Render(140, 10));
+    }
+
+    [Fact]
+    public void Changes_OpenReuseAndReveal_RestoresTreeAndClearsHints()
+    {
+        var data = new Builder().WithFile("a.txt", "text");
+        var git = new ControlledGit();
+        using var session = new ReadingSession(".", data, settings: new(false), git: git);
+        session.UpdateReads();
+        git.Finish("", new GitChange("a.txt", '.', 'M'));
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        session.Insert("edited");
+        window.Handle(Key(ConsoleKey.F, ConsoleModifiers.Control));
+        window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+        Assert.Null(session.Search);
+        Assert.Contains("·M *a.txt", window.Render(140, 8));
+        window.Handle(Key(ConsoleKey.F4));
+        session.UpdateReads();
+        Assert.Contains(TerminalTheme.InactiveCursor.Start + " ·M *a.txt", window.Render(140, 8));
+        Assert.Same(Assert.Single(session.Tabs), session.Editor);
+        window.Handle(Key(ConsoleKey.F1, ConsoleModifiers.Alt));
+        session.UpdateReads();
+        Assert.False(session.ShowingChanges);
+        Assert.Contains("Space Preview", window.Render(140, 8));
+    }
+
+    [Fact]
+    public void Changes_LongUnicodePath_ShowsEndInNarrowFooterAndRestoresListScroll()
+    {
+        var git = new ControlledGit();
+        using var session = new ReadingSession(".", new Builder(), git: git);
+        session.UpdateReads();
+        git.Finish("", Enumerable.Range(1, 20).Select(i => new GitChange($"src/{new string('界', 30)}/файл-{i:D2}", '.', '?')).ToArray());
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+        window.HandleRepeated(Key(ConsoleKey.DownArrow), 15);
+        var frame = window.Render(48, 7);
+        Assert.Contains("файл-16", frame);
+        window.Render(90, 7);
+        window.Handle(Key(ConsoleKey.D1, ConsoleModifiers.Alt));
+        window.Render(90, 7);
+        window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+        Assert.Contains("файл-14", window.Render(90, 7));
+    }
+
+    [Fact]
+    public void Changes_ReturnToEditorThenCloseLastTab_KeepsVisiblePaneFocused()
+    {
+        using var session = Prepare(new Builder().WithFile("a.txt", "text"));
+        var window = new MainWindow(session);
+        window.Handle(Key(ConsoleKey.Enter));
+        window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+        window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+        Assert.Contains("Git unavailable.", window.Render(140, 10));
+        window.Handle(Key(ConsoleKey.Escape));
+        Assert.Equal(SessionFocus.Document, session.Focus);
+        Assert.False(session.ShowingChanges);
+        window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+        window.Handle(Key(ConsoleKey.W, ConsoleModifiers.Alt));
+        Assert.Null(session.ActiveTab);
+        Assert.Equal(SessionFocus.Changes, session.Focus);
+        window.Handle(Key(ConsoleKey.Escape));
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+    }
+
+    [Fact]
+    public async Task Changes_RefreshDoesNotRestartHighlightingOrRedrawCode()
+    {
+        using var parser = new RecordingParser();
+        var git = new ControlledGit();
+        var data = new Builder().WithFile("a.cs", "class Sample {}");
+        using var session = new ReadingSession(".", data, highlighter: new CSharpHighlighter(parser), git: git);
+        session.UpdateReads();
+        git.Finish("", new GitChange("a.cs", '.', 'M'));
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        window.Render(140, 10);
+        await session.PendingRead!.WaitAsync(RecordingParser.Timeout);
+        session.UpdateReads();
+        window.Handle(Key(ConsoleKey.D2, ConsoleModifiers.Alt));
+        window.Render(140, 10);
+        git.Finish("", new GitChange("new.cs", '.', '?'));
+        session.UpdateReads();
+        var frame = window.Render(140, 10);
+        Assert.Contains("Unversioned Files", frame);
+        Assert.DoesNotContain("Sample", frame);
+        Assert.Equal(1, parser.Started);
+        Assert.Null(session.PendingRead);
+    }
+
     private static ReadingSession Prepare(Builder data)
     {
         var session = new ReadingSession(".", data, settings: new(false));

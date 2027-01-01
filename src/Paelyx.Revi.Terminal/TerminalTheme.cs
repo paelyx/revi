@@ -18,6 +18,18 @@ internal static class TerminalTheme
 
     public const string Code = "\e[38;2;188;190;196m";
 
+    public static string GitColor(char marker, string fallback = Text) => marker switch
+    {
+        'M' or 'T' => "\e[38;2;102;172;246m",
+        'A' => "\e[38;2;145;212;119m",
+        '?' => "\e[38;2;209;121;126m",
+        'D' => "\e[38;2;163;161;172m",
+        'R' or 'C' => "\e[38;2;74;200;184m",
+        '!' => "\e[38;2;255;85;91m",
+        'I' => Muted,
+        _ => fallback
+    };
+
     public static string Foreground(HighlightKind kind) => kind switch
     {
         HighlightKind.Keyword or HighlightKind.Directive => "\e[38;2;207;142;109m",

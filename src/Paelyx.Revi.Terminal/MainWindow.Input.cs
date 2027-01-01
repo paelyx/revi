@@ -75,6 +75,7 @@ internal sealed partial class MainWindow
             {
                 ConsoleKey.F1 => session.RevealActiveFile(),
                 ConsoleKey.D1 => session.FocusTree(),
+                ConsoleKey.D2 => session.FocusChanges(),
                 ConsoleKey.E => session.FocusCloseError(),
                 ConsoleKey.W => session.CloseActiveTab(),
                 ConsoleKey.X => session.CloseOthers(),
@@ -87,7 +88,12 @@ internal sealed partial class MainWindow
             && key.Key is ConsoleKey.LeftArrow or ConsoleKey.RightArrow)
             return session.SwitchTab(key.Key == ConsoleKey.LeftArrow ? -1 : 1);
 
-        return session.Focus == SessionFocus.Tree ? HandleTree(key) : HandleDocument(key);
+        return session.Focus switch
+        {
+            SessionFocus.Tree => HandleTree(key),
+            SessionFocus.Changes => HandleChanges(key),
+            _ => HandleDocument(key)
+        };
     }
 
     private bool HandleDialog(ConsoleKeyInfo key)

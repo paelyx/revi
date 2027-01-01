@@ -1,5 +1,6 @@
 using Paelyx.Revi.Application;
 using Paelyx.Revi.FileSystem;
+using Paelyx.Revi.Git;
 using Paelyx.Revi.Highlighting;
 using Paelyx.Revi.Terminal;
 
@@ -41,8 +42,9 @@ internal static class Program
     {
         var settings = SettingsLoader.Load(AppContext.BaseDirectory, Environment.GetEnvironmentVariable("REVI_CONFIG_DIR"),
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
+        using var git = new GitStatusReader();
         using var session = new ReadingSession(path, new ProjectReader(), new ProjectWriter(), settings,
-            highlighter: new CSharpHighlighter());
+            highlighter: new CSharpHighlighter(), git: git);
         TerminalApp.Run(session);
     }
 }

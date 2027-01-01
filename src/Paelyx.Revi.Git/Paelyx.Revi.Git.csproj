@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../Paelyx.Revi.Application/Paelyx.Revi.Application.csproj" />
+    <InternalsVisibleTo Include="Paelyx.Revi.Host.Tests" />
+  </ItemGroup>
+</Project>

@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Text;
 using Paelyx.Revi.Application;
 using Paelyx.Revi.FileSystem;
+using Paelyx.Revi.Git;
 using Paelyx.Revi.Highlighting;
 using Paelyx.Revi.Host;
 using Xunit;
@@ -684,6 +686,210 @@ public sealed class ReadingSessionIntegrationTests
         }
     }
 
+    [Theory]
+    [InlineData("src")]
+    [InlineData("src/file.txt")]
+    public async Task Changes_FromSubdirectory_UsesWholeWorktreeWithoutWriting(string start)
+    {
+        using var repo = new Fixture().WithFile("src/file.txt", "original").WithFile("a.txt", "base")
+            .WithFile("z.txt", "base").WithFile(".gitignore", "ignored/\n");
+        Git(repo, "init", "-b", "main");
+        Git(repo, "add", ".");
+        Git(repo, "commit", "-m", "initial");
+        Git(repo, "mv", "a.txt", "b файл.txt");
+        repo.WithFile("b файл.txt", "rename edited").WithFile("src/file.txt", "staged");
+        Git(repo, "add", "src/file.txt");
+        repo.WithFile("src/file.txt", "unstaged").WithFile("ignored/deep/file", "hidden").WithFile("new file", "new");
+        File.Delete(repo.PathOf("z.txt"));
+
+        string[] paths = [".git/index", ".git/HEAD", ".git/refs/heads/main", "src/file.txt", "b файл.txt", "new file", "ignored/deep/file"];
+        var before = paths.Select(path => (File.GetLastWriteTimeUtc(repo.PathOf(path)), File.ReadAllBytes(repo.PathOf(path)))).ToArray();
+        using var git = new GitStatusReader();
+        using var session = new ReadingSession(repo.PathOf(start), new ProjectReader(), git: git);
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(repo.PathOf("src"), session.Root);
+        var snapshot = Assert.IsType<GitSnapshot>(session.Changes.Snapshot);
+        Assert.Equal(repo.Root, snapshot.Root);
+        Assert.Equal('M', snapshot.Marker(repo.PathOf("src")));
+        Assert.Equal('I', snapshot.Marker(repo.PathOf(Path.Combine("ignored", "deep", "file"))));
+        Assert.Equal([new GitChange("b файл.txt", 'R', 'M', "a.txt"), new("src/file.txt", 'M', 'M'), new("z.txt", '.', 'D')],
+            snapshot.Files(GitGroup.Changes).Select(file => file.Change));
+        Assert.Equal("new file", Assert.Single(snapshot.Files(GitGroup.Unversioned)).Change.Path);
+
+        session.FocusChanges();
+        session.OpenChange();
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal("rename edited", session.Editor!.Content!.Lines[0]);
+        session.RevealActiveFile();
+        Assert.Equal(ReadError.OutsideRoot, session.RevealError);
+        Assert.True(session.ShowingChanges);
+        session.FocusChanges();
+        session.MoveChange(2);
+        session.OpenChange();
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(ReadError.NotFound, session.OpenError);
+        Assert.False(File.Exists(repo.PathOf("z.txt")));
+        Assert.Equal(SessionFocus.Changes, session.Focus);
+        for (var i = 0; i < paths.Length; i++)
+        {
+            var path = repo.PathOf(paths[i]);
+            Assert.Equal(before[i].Item1, File.GetLastWriteTimeUtc(path));
+            Assert.Equal(before[i].Item2, File.ReadAllBytes(path));
+        }
+    }
+
+    [Fact]
+    public async Task Changes_ExternalFileIndexBranchAndBrokenIndex_WakeIdleSession()
+    {
+        using var repo = new Fixture().WithDirectory("src");
+        Git(repo, "init", "-b", "main");
+        using var git = new GitStatusReader();
+        using var session = new ReadingSession(repo.Root, new ProjectReader(), git: git);
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(GitState.Clean, session.Changes.State);
+        Assert.Equal("main", session.Changes.Snapshot!.Branch);
+        Assert.Null(session.Changes.Snapshot.Head);
+
+        repo.WithFile("src/new.txt", "new");
+        await WaitForGitAsync(session, () => session.Changes.Snapshot!.Marker(repo.PathOf("src")) == '?');
+        Assert.False(session.ShowingChanges);
+        Git(repo, "add", "src/new.txt");
+        await WaitForGitAsync(session, () => session.Changes.Selected?.Change.Index == 'A');
+        Git(repo, "commit", "-m", "first");
+        await WaitForGitAsync(session, () => session.Changes.State == GitState.Clean);
+        Git(repo, "switch", "-c", "second");
+        await WaitForGitAsync(session, () => session.Changes.Snapshot!.Branch == "second");
+        Git(repo, "switch", "--detach");
+        await WaitForGitAsync(session, () => session.Changes.Snapshot!.Branch is null);
+        Assert.NotNull(session.Changes.Snapshot.Head);
+
+        var index = repo.PathOf(".git/index");
+        var bytes = File.ReadAllBytes(index);
+        File.WriteAllText(index, "bad");
+        await WaitForGitAsync(session, () => session.Changes.IsStale);
+        File.WriteAllBytes(index, bytes);
+        await WaitForGitAsync(session, () => session.Changes.State == GitState.Clean);
+    }
+
+    [Fact]
+    public async Task Changes_ConflictAppearsOnceAndWinsParentColor()
+    {
+        using var repo = new Fixture().WithFile("src/a", "base");
+        Git(repo, "init", "-b", "main");
+        Git(repo, "add", ".");
+        Git(repo, "commit", "-m", "first");
+        Git(repo, "switch", "-c", "other");
+        repo.WithFile("src/a", "other");
+        Git(repo, "commit", "-am", "second");
+        Git(repo, "switch", "main");
+        repo.WithFile("src/a", "main");
+        Git(repo, "commit", "-am", "third");
+        Git(repo, "merge", "other");
+        repo.WithFile("src/b", "new");
+        using var git = new GitStatusReader();
+        var result = await git.ReadAsync(repo.Root, 1, default);
+        var snapshot = Assert.IsType<GitSnapshot>(result.Snapshot);
+        Assert.Equal(2, snapshot.Count);
+        Assert.Empty(snapshot.Files(GitGroup.Changes));
+        Assert.Equal(new GitChange("src/a", 'U', 'U', Conflict: true), Assert.Single(snapshot.Files(GitGroup.Conflicts)).Change);
+        Assert.Equal('!', snapshot.Marker(repo.PathOf("src")));
+    }
+
+    [Fact]
+    public async Task Changes_OutsideRepositoryAndMissingExecutable_AreDistinct()
+    {
+        using var repo = new Fixture().WithFile("file", "text");
+        using var git = new GitStatusReader();
+        using var missing = new GitStatusReader(repo.PathOf("nonexistent.exe"));
+        Assert.Equal(GitState.OutsideRepository, (await git.ReadAsync(repo.Root, 1, default)).State);
+        Assert.Equal(GitState.Unavailable, (await missing.ReadAsync(repo.Root, 1, default)).State);
+    }
+
+    [Fact]
+    public async Task Changes_LinkedWorktree_SeesPrivateIndexAndSharedBranchRef()
+    {
+        using var repo = new Fixture().WithFile("a.txt", "original");
+        Git(repo, "init", "-b", "main");
+        Git(repo, "add", ".");
+        Git(repo, "commit", "-m", "initial");
+        Git(repo, "worktree", "add", "-b", "linked", "other");
+        repo.WithFile("a.txt", "second");
+        Git(repo, "commit", "-am", "second");
+
+        using var git = new GitStatusReader();
+        using var session = new ReadingSession(repo.PathOf("other/a.txt"), new ProjectReader(), git: git);
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal("linked", session.Changes.Snapshot!.Branch);
+        var original = session.Changes.Snapshot.Head;
+        Git(repo, "update-ref", "refs/heads/linked", "main");
+        await WaitForGitAsync(session, () => session.Changes.Snapshot!.Head != original);
+        Assert.Equal('M', session.Changes.Selected!.Change.Index);
+        repo.WithFile("other/a.txt", "second");
+        Git(repo, "-C", "other", "add", "a.txt");
+        await WaitForGitAsync(session, () => session.Changes.State == GitState.Clean);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Equal("original", session.ActiveTab!.Content!.Lines[0]);
+    }
+
+    [Fact]
+    public async Task Changes_DeletionAfterSnapshot_DoesNotOpenOrRecreateTheFile()
+    {
+        using var repo = new Fixture().WithFile("README.md", "original").WithFile("a.txt", "base");
+        Git(repo, "init", "-b", "main");
+        Git(repo, "add", ".");
+        Git(repo, "commit", "-m", "initial");
+        repo.WithFile("a.txt", "edited");
+        using var git = new GitStatusReader();
+        using var session = new ReadingSession(repo.Root, new ProjectReader(), git: git);
+        await WaitForPendingReadsAsync(session);
+        session.FocusChanges();
+        await WaitForPendingReadsAsync(session);
+        var selected = session.Changes.Selected!;
+        File.Delete(selected.FullPath);
+
+        session.OpenChange();
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(ReadError.NotFound, session.OpenError);
+        Assert.False(File.Exists(selected.FullPath));
+        Assert.Equal("README.md", Assert.Single(session.Tabs).Name);
+        Assert.Equal(SessionFocus.Changes, session.Focus);
+    }
+
+    private static async Task WaitForGitAsync(ReadingSession session, Func<bool> done)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (!done())
+        {
+            await (session.PendingRead ?? session.GitSignal!).WaitAsync(timeout.Token);
+            session.UpdateReads();
+        }
+    }
+
+    private static void Git(Fixture repo, params string[] arguments)
+    {
+        var info = new ProcessStartInfo("git")
+        {
+            WorkingDirectory = repo.Root,
+            UseShellExecute = false,
+            RedirectStandardError = true,
+            RedirectStandardOutput = true,
+            CreateNoWindow = true
+        };
+        foreach (var key in info.Environment.Keys.Where(k => k.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase)).ToArray())
+            info.Environment.Remove(key);
+        info.Environment["GIT_CONFIG_NOSYSTEM"] = "1";
+        info.Environment["GIT_CONFIG_GLOBAL"] = repo.PathOf("missing.config");
+        foreach (var option in new[] { "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false" })
+            info.ArgumentList.Add(option);
+        foreach (var argument in arguments)
+            info.ArgumentList.Add(argument);
+        using var process = Process.Start(info)!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.True(process.ExitCode == (arguments[0] == "merge" ? 1 : 0), error + output.GetAwaiter().GetResult());
+    }
+
     private static async Task<HighlightLines> HighlightAsync(ReadingSession session)
     {
         session.HighlightVisibleLines(4);
@@ -762,6 +968,7 @@ public sealed class ReadingSessionIntegrationTests
                 }
                 else
                 {
+                    item.Attributes &= ~FileAttributes.ReadOnly;
                     item.Delete();
                 }
             }

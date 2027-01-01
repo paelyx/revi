@@ -161,6 +161,7 @@ public sealed partial class ReadingSession
             }
 
             tab.SavedRevision = write.Snapshot.Revision;
+            RefreshGit(delayed: true);
             tab.DiskVersion = version;
             tab.SaveError = null;
             if (CloseBlockedBy == tab)
