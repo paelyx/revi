@@ -3,6 +3,7 @@
     <File Path="src/Directory.Build.props" />
     <Project Path="src/Paelyx.Revi.Application/Paelyx.Revi.Application.csproj" />
     <Project Path="src/Paelyx.Revi.FileSystem/Paelyx.Revi.FileSystem.csproj" />
+    <Project Path="src/Paelyx.Revi.Git/Paelyx.Revi.Git.csproj" />
     <Project Path="src/Paelyx.Revi.Highlighting/Paelyx.Revi.Highlighting.csproj" />
     <Project Path="src/Paelyx.Revi.Host/Paelyx.Revi.Host.csproj" />
     <Project Path="src/Paelyx.Revi.Terminal/Paelyx.Revi.Terminal.csproj" />

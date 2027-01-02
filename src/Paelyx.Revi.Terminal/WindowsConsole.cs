@@ -24,6 +24,7 @@ internal sealed class WindowsConsole : IDisposable
     private readonly AutoResetEvent _readReady;
     private readonly WaitHandle[] _signals;
     private Task? _observed;
+    private Task? _observedGit;
     private readonly string _title = OperatingSystem.IsWindows() ? Console.Title : "";
     private bool _entered;
 
@@ -109,7 +110,7 @@ internal sealed class WindowsConsole : IDisposable
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern bool ReadConsoleInputW(nint input, [Out] InputRecord[] records, int length, out int count);
 
-    public void Wait(Task? read, int timeout)
+    public void Wait(Task? read, Task? gitSignal, int timeout)
     {
         // Use one signal for the session instead of materializing a kernel handle
         // for each Task. Only ReadingSession can apply a result after a wakeup.
@@ -119,6 +120,11 @@ internal sealed class WindowsConsole : IDisposable
             read?.ConfigureAwait(false).GetAwaiter().OnCompleted(Wake);
         }
 
+        if (gitSignal != _observedGit)
+        {
+            _observedGit = gitSignal;
+            gitSignal?.ConfigureAwait(false).GetAwaiter().OnCompleted(Wake);
+        }
         WaitHandle.WaitAny(_signals, timeout);
     }
 

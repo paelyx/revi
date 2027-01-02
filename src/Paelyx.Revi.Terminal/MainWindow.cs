@@ -16,10 +16,11 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
     private int _width;
     private int _height;
     private int _treeFirst;
+    private (string Name, int Indent, string Color, string Output)[] _fileRows = [];
     private int _tabBarWidth = -1;
     private SessionFocus _tabBarFocus;
     private DocumentTab? _tabBarActiveTab;
-    private readonly List<(DocumentTab Tab, string Suffix)> _tabBarTabs = [];
+    private readonly List<(string Name, string RelativePath, string Suffix)> _tabBarTabs = [];
     private long? _loadingAt;
     // Retain a bounded set of rendered rows for vertical movement and edits elsewhere on screen.
     private readonly record struct RenderedLine(int Index, int Digits, int Offset, int From, int To, string Text,
@@ -29,6 +30,7 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
     private bool _wasDialog;
     private IReadOnlyList<DocumentTab>? _shownClosePrompt;
     private bool _showingNotice;
+    private int _statusSlotWidth;
     private long _renderedTreeVersion = -1;
     private long _renderedContentVersion = -1;
 
@@ -54,7 +56,9 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             _tabBarWidth = -1;
             _renderedTreeVersion = -1;
             _renderedContentVersion = -1;
+            _fileRows = new (string, int, string, string)[Rows];
             _editorRows = [];
+            _statusSlotWidth = 0;
             _frame.Clear();
         }
 
@@ -91,10 +95,14 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             _hasContent = false;
         }
 
-        if (resized || _renderedTreeVersion != session.TreeVersion)
+        if (resized || _renderedTreeVersion != session.TreeVersion
+            || (session.ShowingChanges && _renderedContentVersion != session.ContentVersion))
         {
             _renderedTreeVersion = session.TreeVersion;
-            DrawTree(left);
+            if (session.ShowingChanges)
+                DrawChanges(left);
+            else
+                DrawTree(left);
             DrawStatus(width, height - 1);
         }
 
@@ -161,6 +169,8 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             ConsoleKey.Escape => session.EscapeTree(),
             ConsoleKey.PageUp => session.MoveSelectionBy(-Rows),
             ConsoleKey.PageDown => session.MoveSelectionBy(Rows),
+            ConsoleKey.Home => session.MoveSelectionBy(session.SelectedIndex < 0 ? 1 : -session.SelectedIndex),
+            ConsoleKey.End => session.MoveSelectionBy(session.SelectedIndex < 0 ? -1 : session.TreeRows.Count - 1 - session.SelectedIndex),
             _ => false
         };
     }
@@ -278,6 +288,21 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             }
 
             var baseStyle = node.Entry.IsDirectory ? TerminalTheme.Directory : TerminalTheme.Text;
+            if (!node.IsExpanded && session.Changes.Snapshot is { } snapshot)
+                baseStyle = TerminalTheme.GitColor(snapshot.Marker(node.Entry.Path), baseStyle);
+            if (!node.Entry.IsDirectory)
+            {
+                // Key by tree index so scrolling can reuse the overlapping rows.
+                ref var cached = ref _fileRows[index % _fileRows.Length];
+                if (cached.Name != node.Entry.Name || cached.Indent != indentWidth || cached.Color != baseStyle)
+                {
+                    var label = TerminalText.Clip(" " + indent + marker + node.Entry.Name, width);
+                    cached = (node.Entry.Name, indentWidth, baseStyle, baseStyle + label);
+                }
+                _frame.Write(1, row + 1, width, cached.Output);
+                continue;
+            }
+
             var mainText = TerminalText.Clip(" " + indent + marker + node.Entry.Name, width);
             if (suffix.Length == 0)
             {
@@ -385,7 +410,9 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
 
         for (var i = 0; i < tabs.Count; i++)
         {
-            if (!ReferenceEquals(_tabBarTabs[i].Tab, tabs[i]) || _tabBarTabs[i].Suffix != Suffix(tabs[i]))
+            var tab = tabs[i];
+            var cached = _tabBarTabs[i];
+            if (cached.Name != tab.Name || cached.RelativePath != tab.RelativePath || cached.Suffix != Suffix(tab))
                 return true;
         }
 
@@ -400,7 +427,10 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         _tabBarActiveTab = session.ActiveTab;
         _tabBarTabs.Clear();
         for (var i = 0; i < tabs.Count; i++)
-            _tabBarTabs.Add((tabs[i], Suffix(tabs[i])));
+        {
+            var tab = tabs[i];
+            _tabBarTabs.Add((tab.Name, tab.RelativePath, Suffix(tab)));
+        }
     }
 
     private string Suffix(DocumentTab tab) =>
@@ -659,6 +689,13 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         }
         if (session.Editor?.Content?.ReadOnlyReason is { } reason)
             return reason == ReadError.AccessDenied ? "Read-only. No write access." : "Read-only. Editing requires UTF-8.";
+        if (session.OpenError is { } openError)
+            return openError switch
+            {
+                ReadError.NotFound => "Working file not found.",
+                ReadError.AccessDenied => "Access denied.",
+                _ => "Cannot open working file."
+            };
         return session.Settings.Warning;
     }
 
@@ -689,16 +726,24 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             _showingNotice = notice is not null;
             if (_showingNotice)
             {
-                _frame.ForgetStatusHints(y);
+                _frame.Forget(width - _statusSlotWidth - 1, y);
                 return;
             }
         }
-        var (hints, hintsSlotWidth) = SelectStatusHints(innerWidth);
+        var (hints, hintsSlotWidth) = session.Focus == SessionFocus.Changes
+            ? ChangesHints(innerWidth) : SelectStatusHints(innerWidth);
+        if (_statusSlotWidth != hintsSlotWidth)
+        {
+            _frame.Write(1, y, innerWidth, "");
+            _frame.Forget(width - _statusSlotWidth - 1, y);
+            _statusSlotWidth = hintsSlotWidth;
+        }
         if (session.Search is not null)
             hints = hintsSlotWidth >= 50 ? "Enter/F3 Next   Shift+F3 Previous   Esc Close" :
                 hintsSlotWidth >= 18 ? "F3 Next  Esc Close" : "Esc Close";
         var path = session.Focus == SessionFocus.Document
             ? session.ActiveTab?.Path ?? session.Selected?.Path ?? session.Root
+            : session.Focus == SessionFocus.Changes ? ChangesPath()
             : session.Selected?.Path ?? session.Root;
 
         var pathWidth = Math.Max(0, innerWidth - hintsSlotWidth - 2);
@@ -711,7 +756,11 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             _ => "Reveal failed."
         };
         var style = status is null ? TerminalTheme.Text : TerminalTheme.Error;
-        _frame.Write(1, y, pathWidth, style + TerminalText.Clip(status ?? path, pathWidth));
+        if (status is null && session.Focus == SessionFocus.Changes && session.Changes.Selected is { } selected)
+            style = TerminalTheme.GitColor(selected.Change.Marker);
+        var text = status is null && session.Focus == SessionFocus.Changes
+            ? TerminalText.ClipPath(path, pathWidth) : TerminalText.Clip(status ?? path, pathWidth);
+        _frame.Write(1, y, pathWidth, style + text);
 
         var paddedHints = hints.Length < hintsSlotWidth
             ? new string(' ', hintsSlotWidth - hints.Length) + hints
@@ -721,11 +770,11 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
 
     private (string Hints, int SlotWidth) SelectStatusHints(int innerWidth)
     {
-        const string treeFull = "↑↓ Move   Ctrl+↑↓ Branch   ←→ Fold   Space Preview   Enter Open   " +
+        const string treeFull = "↑↓ Move   Ctrl+↑↓ Branch   ←→ Fold   Space Preview   Enter Open   Alt+2 Changes   " +
             "Ctrl+Alt+←→ Tabs   Alt+W Close   Alt+X Close others   Alt+P Pin   Alt+F1 Reveal   Esc Back   Ctrl+Q Quit";
         const string treeMedium = "↑↓ Move   ←→ Fold   Space Preview   Enter Open   Alt+F1 Reveal   Ctrl+Q Quit";
-        const string docFull = "Alt+1 Tree   Alt+F1 Reveal   Ctrl+Alt+←→ Tabs   Alt+W Close   Alt+X Close others   Alt+P Pin   " +
-            "Ctrl+F Find   Ctrl+S Save   Ctrl+Z Undo   Ctrl+Shift+Z Redo   Ctrl+Q Quit";
+        const string docFull = "Alt+1 Tree   Alt+2 Changes   Alt+F1 Reveal   Ctrl+Alt+←→ Tabs   Alt+W Close   Alt+X Close others   " +
+            "Alt+P Pin   Ctrl+F Find   Ctrl+S Save   Ctrl+Z Undo   Ctrl+Shift+Z Redo   Ctrl+Q Quit";
         const string docMedium = "Alt+1 Tree   Alt+F1 Reveal   Ctrl+F Find   Ctrl+S Save   Ctrl+Q Quit";
         const string narrow = "Ctrl+Q Quit";
 

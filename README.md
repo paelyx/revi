@@ -23,6 +23,9 @@ Pass a subdirectory or a file to open it directly.
 | Key | Action |
 | --- | --- |
 | Alt+1 | Focus the file tree at its previous selection |
+| Alt+2 | Show Git Changes and focus its previous selection |
+| F4 in Git Changes | Open the working file or focus its existing tab |
+| Esc in Git Changes | Return to the previous pane and focus |
 | Alt+F1 | Expand the path to the active tab, select its file and focus the tree. Dismiss the preview on success |
 | ↑ / ↓ | Move between visible files and directories in the tree, or move the caret vertically |
 | Ctrl+↑ / Ctrl+↓ | Jump between expanded directories in the tree, stepping onto the adjacent collapsed folder at the edge |
@@ -37,8 +40,8 @@ Pass a subdirectory or a file to open it directly.
 | Alt+W | Close the active tab, including a pinned tab. Select its right neighbor if possible |
 | Alt+X | Close the other unpinned tabs. Both close commands are disabled during preview |
 | Esc | Dismiss any preview in the tree and return focus to the active document |
-| PgUp / PgDn | Page through the file tree when focused there, or scroll the document by one page |
-| Home / End | Move to the start or end of the line |
+| PgUp / PgDn | Move one page in the file tree or Git Changes, or scroll the document by one page |
+| Home / End | Jump to the top or bottom of the tree or Git Changes, or to the start or end of the current line in the editor |
 | Shift + arrows, Home, End or paging keys | Extend or shrink a selection |
 | Enter / Tab | Insert a line break or a tab in the editor |
 | Backspace / Delete | Remove the selection or one grapheme before / after the caret. At line boundaries join lines |
@@ -52,7 +55,7 @@ Pass a subdirectory or a file to open it directly.
 | Alt+E | Go to the file whose save error blocked closing or quitting |
 | Ctrl+Q | Close all tabs, including pinned tabs, and return to the shell |
 
-Opening a file from a preview reuses its snapshot. Space on an open file shows the current text,
+Enter in the tree reuses a ready preview of the selected file. Space on an open file shows the current text,
 including local edits. Esc returns to the editor with its own selection, scroll position and history.
 
 Word movement keeps letters, digits and underscores together, including `user_id2` and `camelCase`.
@@ -119,8 +122,8 @@ Missing files and omitted fields use these defaults.
 Use a positive integer delay in milliseconds. Invalid settings disable autosave and show a warning.
 Correct the file and restart. Revi leaves the settings file untouched.
 
-- **Automatic.** Each edit restarts that tab's timer. Switching tabs or returning to the tree
-  saves the outgoing document. Terminal focus loss saves all changes if reported by the terminal.
+- **Automatic.** Each edit restarts that tab's timer. Switching tabs, returning to the tree
+  or opening Git Changes saves the outgoing document. Terminal focus loss saves all changes if reported by the terminal.
   Closing or quitting waits for the latest changes to the targeted files. Ordinary saves are silent.
 - **Manual.** Set `autoSave` to `false`. A `*` marks unsaved tabs. Only Ctrl+S or confirming Save
   in a close dialog writes changes. Multiple modified targets get Save All, Discard All and Cancel.
@@ -143,7 +146,33 @@ confirm **Close without saving** to leave the external file untouched.
 Revi writes and flushes a temporary file in the same directory, compares the current file's SHA-256
 with the last loaded or saved bytes, then replaces the existing file. A missing target is never recreated.
 Another process can still change the path between the final check and replacement.
-Revi performs no staging, commits or other Git operations.
+Revi never stages, commits or pushes changes.
+
+## Git Changes
+
+Revi uses Git CLI in the background to color files and collapsed directories. Alt+2 shows the
+whole worktree, even when you started in a subdirectory or opened a file directly. The tree keeps
+its original root. Use Alt+1 to return to it or Alt+F1 to reveal an open file under that root.
+Both lists remember their selection, scroll position and expanded groups.
+
+Use ↑ and ↓ to move, or PgUp and PgDn to move by a page of visible rows, including group headings.
+Press ← to reach a group heading or collapse it. Press → to expand a group
+or enter its first row. Home and End reach the top and bottom of the entire list, skipping collapsed contents.
+F4 focuses an existing tab with its unsaved edits or reads the file from disk, even if a preview is open.
+Deleted files stay in the list and cannot be recreated with F4. Space leaves the list and any
+tree preview unchanged. Esc returns to the previous context.
+
+Blue names indicate modified files and green names indicate added files. The selected path in the
+footer shows the same color. Other markers include `D` for deleted, `R` for renamed, `?` for untracked
+and `!` for a conflict. Renames show both paths.
+Ignored paths appear dim in the tree and stay out of the list. A separate `*` marks unsaved edits
+on a listed file. Edits in memory alone never add a row.
+
+Revi reads status with optional Git locks disabled. It refreshes on entry, successful saves and
+external changes to files, the index or the branch. During continuous writes, `Updating` indicates
+that another refresh is pending. A failed refresh marks the previous result stale.
+Without Git or outside a repository, the panel explains why status is unavailable. You can still
+browse, edit and save files.
 
 See the [WezTerm benchmark](benchmarks/latency/README.md) to compare navigation and preview latency across Revi builds and Yazi.
 

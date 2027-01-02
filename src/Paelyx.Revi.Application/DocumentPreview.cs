@@ -16,8 +16,8 @@ public sealed class DocumentPreview
         _onViewChanged = onViewChanged;
     }
 
-    public string Path { get; }
-    public string RelativePath { get; }
+    public string Path { get; private set; }
+    public string RelativePath { get; private set; }
     private DocumentSnapshot? _snapshot;
     internal DocumentSnapshot? Snapshot => SourceTab?.Snapshot ?? _snapshot;
     public FilePreview? Content => Snapshot?.Content;
@@ -44,5 +44,11 @@ public sealed class DocumentPreview
     {
         PendingReadId = null;
         _snapshot = new(Guid.NewGuid(), 1, content);
+    }
+
+    internal void UpdatePath(string path, string relativePath)
+    {
+        Path = path;
+        RelativePath = relativePath;
     }
 }

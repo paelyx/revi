@@ -3405,6 +3405,265 @@ public sealed class ReadingSessionTests
         return session;
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Git_BurstDuringRead_DropsStaleResultAndUsesLatestSelection(bool failure)
+    {
+        var data = new Builder();
+        var git = new ControlledGit();
+        using var session = new ReadingSession(data.Root, data, clock: data, git: git);
+        session.UpdateReads();
+        git.Finish(data.Root, new("a", '.', 'M'), new("b", '.', 'M'));
+        session.UpdateReads();
+        session.FocusChanges();
+        for (var i = 0; i < 100; i++)
+            git.Signal();
+        Assert.True(session.GitSignal!.IsCompleted);
+        session.UpdateReads();
+        session.MoveChange(1);
+        Assert.Equal(2, git.Count);
+        if (failure)
+            git.Fail();
+        else
+            git.Finish(data.Root, new GitChange("wrong", 'A', '.'));
+        session.UpdateReads();
+        Assert.Equal(GitState.Ready, session.Changes.State);
+        Assert.Equal("branch-1", session.Changes.Snapshot!.Branch);
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        session.UpdateReads();
+        Assert.Equal(3, git.Count);
+        git.Finish(data.Root, new("0", '.', 'M'), new("a", '.', 'M'), new("b", '.', 'M'));
+        session.UpdateReads();
+        Assert.Equal("b", session.Changes.Selected!.Change.Path);
+        Assert.Equal(3, session.Changes.SelectedIndex);
+        Assert.Equal("branch-3", session.Changes.Snapshot!.Branch);
+        Assert.Null(session.PendingRead);
+        session.FocusChanges();
+        session.Dispose();
+        Assert.True(git.LastToken.IsCancellationRequested);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Git_ContinuousWrites_ShowProgressButDiscardOldContext(bool failure)
+    {
+        var data = new Builder();
+        var git = new ControlledGit();
+        using var session = new ReadingSession(data.Root, data, clock: data, git: git);
+        session.UpdateReads();
+        for (var i = 1; i <= 3; i++)
+        {
+            Assert.Equal(i, git.Count);
+            data.Advance(250);
+            git.Signal();
+            git.Finish(data.Root, new GitChange($"file-{i}", '.', 'M'));
+            session.UpdateReads();
+            if (i == 1)
+                Assert.Equal(GitState.Loading, session.Changes.State);
+            else
+            {
+                Assert.Equal(GitState.Ready, session.Changes.State);
+                Assert.True(session.Changes.IsRefreshing);
+                Assert.Equal($"file-{i}", session.Changes.Selected!.Change.Path);
+            }
+            await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+            session.UpdateReads();
+        }
+
+        git.Signal(GitSignalKind.Context);
+        git.Signal();
+        data.Advance(1000);
+        if (failure)
+            git.Fail();
+        else
+            git.Finish(data.Root, new GitChange("wrong", '.', 'M'));
+        session.UpdateReads();
+        Assert.Equal(GitState.Ready, session.Changes.State);
+        Assert.Equal("file-3", session.Changes.Selected!.Change.Path);
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        session.UpdateReads();
+        Assert.Equal(5, git.Count);
+        git.Finish(data.Root, new GitChange("latest", '.', 'M'));
+        session.UpdateReads();
+        Assert.False(session.Changes.IsRefreshing);
+        Assert.Equal("latest", session.Changes.Selected!.Change.Path);
+        Assert.Null(session.PendingRead);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(ReadError.NotFound)]
+    public void OpenChange_ReturningToSamePathOrEscaping_DiscardsOldCheck(ReadError? result)
+    {
+        var data = new Builder().WithFiles("readme");
+        var git = new ControlledGit();
+        using var session = new ReadingSession(data.Root, data, git: git);
+        session.UpdateReads();
+        data.CompleteFileRead(0, "original");
+        git.Finish(data.Root, new("a", '.', 'M'), new("b", '.', 'M'));
+        session.UpdateReads();
+        session.PreviewSelected();
+        var preview = session.Preview;
+        session.RevealActiveFile();
+        session.FocusChanges();
+        Assert.True(data.Checks[0].Token.IsCancellationRequested);
+        data.Checks[0].Source.SetResult(null);
+        session.OpenChange();
+        session.MoveChange(1);
+        session.MoveChange(-1);
+        data.Checks[1].Source.SetResult(result);
+        session.UpdateReads();
+        Assert.Null(session.OpenError);
+        Assert.Equal(SessionFocus.Changes, session.Focus);
+        session.OpenChange();
+        session.OpenChange();
+        Assert.True(data.Checks[2].Token.IsCancellationRequested);
+        session.EscapeChanges();
+        data.Checks[2].Source.SetResult(result);
+        data.Checks[3].Source.SetResult(result);
+        session.UpdateReads();
+        Assert.Same(preview, session.Preview);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Null(session.OpenError);
+        Assert.Single(session.Tabs);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FocusChanges_KeepsEditorStateAndRefreshesAfterSuccessfulSave(bool auto)
+    {
+        var data = new Builder().WithFilePath("file", Path.Combine("repo", "file"));
+        var git = new ControlledGit();
+        using var session = new ReadingSession(data.Root, data, data, new(auto), git: git);
+        session.UpdateReads();
+        data.FileReads[0].Source.SetResult(new FilePreview(["base"], Version: "original"));
+        git.Finish(data.Root, new GitChange("file", '.', 'M'));
+        session.UpdateReads();
+        session.OpenSelected();
+        session.TogglePin();
+        session.Insert("edit");
+        session.MoveCaret(default, true);
+        var tab = session.Editor!;
+        session.FocusChanges();
+        git.Finish(data.Root, new GitChange("file", '.', 'M'));
+        session.UpdateReads();
+        Assert.Equal(auto ? 1 : 0, data.Writes.Count);
+        if (auto)
+        {
+            data.FinishSave(0);
+            session.UpdateReads();
+            await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+            session.UpdateReads();
+            Assert.Equal(3, git.Count);
+            git.Finish(data.Root, new GitChange("file", '.', 'M'));
+            session.UpdateReads();
+        }
+        Assert.Equal(!auto, session.IsModified(tab.Path));
+        session.OpenChange();
+        data.Checks.Single().Source.SetResult(null);
+        session.UpdateReads();
+        Assert.Same(tab, session.Editor);
+        Assert.True(session.ShowingChanges);
+        Assert.Equal("edit", tab.SelectedText);
+        Assert.True(tab.IsPinned);
+        Assert.True(session.Undo());
+        Assert.Equal("base", tab.Content!.Lines[0]);
+    }
+
+    [Fact]
+    public void Git_FailureInDifferentRepository_ClearsSelectionAndCancelsPendingOpen()
+    {
+        var data = new Builder().WithFiles("a.txt");
+        var git = new ControlledGit();
+        using var session = new ReadingSession(data.Root, data, git: git);
+        session.UpdateReads();
+        git.Finish("parent", new GitChange("other.txt", '.', 'M'));
+        session.UpdateReads();
+        session.FocusChanges();
+        session.OpenChange();
+        Assert.Single(data.Checks);
+
+        git.Fail("child");
+        session.UpdateReads();
+
+        Assert.True(data.Checks[0].Token.IsCancellationRequested);
+        Assert.Equal(GitState.Failed, session.Changes.State);
+        Assert.False(session.Changes.IsStale);
+        Assert.Null(session.Changes.Snapshot);
+        Assert.Null(session.Changes.Selected);
+        Assert.False(session.OpenChange());
+        data.Checks[0].Source.SetResult(null);
+        session.UpdateReads();
+        Assert.Equal(SessionFocus.Changes, session.Focus);
+        Assert.Single(session.Tabs);
+    }
+
+    [Fact]
+    public void Git_PathCasingChanges_PreserveDistinctRootEntriesWhenTargetsCollide()
+    {
+        var data = new Builder();
+        foreach (var name in new[] { "a.txt", "A.txt", "b.txt", "B.TXT" })
+            data.WithFilePath(name, Path.Combine(data.Root, name));
+        data.ResolvePath = path => Path.GetFileName(path) switch
+        {
+            "a.txt" => Path.Combine(data.Root, "A.txt"),
+            "b.txt" or "B.TXT" => Path.Combine(data.Root, "B.txt"),
+            _ => path
+        };
+        var git = new ControlledGit();
+        using var session = new ReadingSession(data.Root, data, git: git);
+        session.UpdateReads();
+        git.Finish(data.Root, new GitChange("A.txt", '.', '?'), new GitChange("B.txt", '.', '?'));
+        session.UpdateReads();
+
+        Assert.Equal(["a.txt", "A.txt", "B.txt", "B.TXT"], session.TreeRows.Select(node => node.Entry.Name));
+    }
+
+    [Fact]
+    public async Task Git_BoundarySignal_BlocksOldOpenCancelsPendingAndResetsSnapshotOnFailure()
+    {
+        var data = new Builder().WithFiles("a.txt");
+        var git = new ControlledGit();
+        using var session = new ReadingSession(data.Root, data, git: git);
+        session.UpdateReads();
+        git.Finish("parent", new GitChange("other.txt", '.', 'M'));
+        session.UpdateReads();
+        session.FocusChanges();
+        git.Finish("parent", new GitChange("other.txt", '.', 'M'));
+        session.UpdateReads();
+        session.OpenChange();
+        Assert.Single(data.Checks);
+
+        git.Signal(GitSignalKind.Boundary);
+        session.UpdateReads();
+        Assert.True(data.Checks[0].Token.IsCancellationRequested);
+        Assert.False(session.OpenChange());
+        data.Checks[0].Source.SetResult(null);
+        session.UpdateReads();
+        Assert.Equal(SessionFocus.Changes, session.Focus);
+        Assert.Single(session.Tabs);
+
+        await session.PendingRead!.WaitAsync(TimeSpan.FromSeconds(5));
+        session.UpdateReads();
+        git.Fail();
+        session.UpdateReads();
+        Assert.Equal(GitState.Failed, session.Changes.State);
+        Assert.False(session.Changes.IsStale);
+        Assert.Null(session.Changes.Snapshot);
+        Assert.Null(session.Changes.Selected);
+        Assert.False(session.OpenChange());
+
+        session.FocusChanges();
+        git.Finish("child", new GitChange("a.txt", 'A', '.'));
+        session.UpdateReads();
+        Assert.Equal(GitState.Ready, session.Changes.State);
+        Assert.Equal("a.txt", session.Changes.Selected!.Change.Path);
+        Assert.True(session.OpenChange());
+    }
+
     private static ReadingSession Prepare(Builder data)
     {
         var session = new ReadingSession(data.Root, data);
@@ -3461,6 +3720,8 @@ public sealed class ReadingSessionTests
         private string? _requested;
 
         public string Root { get; } = "repo";
+        public Func<string, string>? ResolvePath { get; set; }
+        public Func<string, string>? CreatePathResolver(CancellationToken token) => ResolvePath;
         public List<(string Path, CancellationToken Token, TaskCompletionSource<ReadError?> Source)> Checks { get; } = [];
         public List<(string Path, CancellationToken Token, TaskCompletionSource<FilePreview> Source)> FileReads { get; } = [];
         public List<(string Path, CancellationToken Token, TaskCompletionSource<DirectoryListing> Source)> DirectoryReads { get; } = [];
