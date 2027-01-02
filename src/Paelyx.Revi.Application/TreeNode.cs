@@ -12,8 +12,8 @@ public sealed class TreeNode
         Parent = parent;
     }
 
-    public ProjectEntry Entry { get; }
-    public string RelativePath { get; }
+    public ProjectEntry Entry { get; private set; }
+    public string RelativePath { get; private set; }
     public int Depth { get; }
     public TreeNode? Parent { get; }
     public TreeNodeState State { get; private set; } = TreeNodeState.Collapsed;
@@ -86,5 +86,11 @@ public sealed class TreeNode
         Error = null;
         State = TreeNodeState.Collapsed;
         PendingReadId = null;
+    }
+
+    internal void UpdatePath(string name, string path, string relativePath)
+    {
+        Entry = Entry with { Name = name, Path = path };
+        RelativePath = relativePath;
     }
 }

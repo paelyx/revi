@@ -81,6 +81,8 @@ public sealed class ProjectReader : IProjectReader
     // Keep junctions intact and preserve distinct names in case-sensitive directories.
     private static string MatchPathCase(string path, bool directoriesOnly, Dictionary<string, string>? cache, CancellationToken token)
     {
+        if (cache is not null && cache.TryGetValue(path, out var whole))
+            return whole;
         var root = Path.GetPathRoot(path);
         if (string.IsNullOrEmpty(root))
             return path;

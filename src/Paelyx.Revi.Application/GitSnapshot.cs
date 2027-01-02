@@ -78,7 +78,7 @@ public sealed class GitSnapshot
                 Mark(FullPath(origin, resolvePath), change.Marker);
             }
 
-            var fullPath = FullPath(path, resolvePath);
+            var fullPath = FullPath(path, resolvePath, resolveLeaf: change.Group != GitGroup.Unversioned);
             files.Add(new(Root, generation, change, fullPath, label));
             Mark(fullPath, change.Marker);
         }
@@ -94,10 +94,32 @@ public sealed class GitSnapshot
     internal bool Locate(string path, out (GitGroup Group, int Index) location) =>
         _locations.TryGetValue(path, out location) || _renames.TryGetValue(path, out location);
 
-    private string FullPath(string path, Func<string, string>? resolvePath)
+    internal bool ContainsExactPath(string fullPath) =>
+        _markers.ContainsKey(fullPath) || _ignored.Contains(fullPath);
+
+    internal HashSet<string>? CreateCaseInsensitivePaths()
+    {
+        if (_markers.Count == 0 && _ignored.Count == 0)
+            return null;
+        var paths = new HashSet<string>(_markers.Count + _ignored.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var key in _markers.Keys)
+            paths.Add(key);
+        foreach (var key in _ignored)
+            paths.Add(key);
+        return paths;
+    }
+
+    private string FullPath(string path, Func<string, string>? resolvePath, bool resolveLeaf = true)
     {
         var full = Path.Combine(Root, path.Replace('/', Path.DirectorySeparatorChar));
-        return resolvePath is null ? full : resolvePath(full);
+        if (resolvePath is null)
+            return full;
+        if (resolveLeaf)
+            return resolvePath(full);
+        if (!path.Contains('/'))
+            return full;
+        var parent = Path.GetDirectoryName(full)!;
+        return Path.Combine(resolvePath(parent), Path.GetFileName(full));
     }
 
     private void Mark(string path, char marker)

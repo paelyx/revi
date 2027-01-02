@@ -130,5 +130,46 @@ public sealed class GitChangesTests
         Assert.Equal("a.txt", list.Selected!.Change.Path);
     }
 
+    [Fact]
+    public void Parse_UntrackedFilesResolveOnlyParentDirectoryWhileTrackedAndCombinedResolveLeaf()
+    {
+        var calls = new List<string>();
+        var map = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["repo"] = "Repo",
+            [Path.Combine("Repo", "src")] = Path.Combine("Repo", "Src"),
+            [Path.Combine("Repo", "src", "tracked.txt")] = Path.Combine("Repo", "Src", "Tracked.txt"),
+            [Path.Combine("Repo", "src", "same.txt")] = Path.Combine("Repo", "Src", "Same.txt"),
+            [Path.Combine("Repo", "src", "to.txt")] = Path.Combine("Repo", "Src", "To.txt"),
+            [Path.Combine("Repo", "src", "from.txt")] = Path.Combine("Repo", "Src", "From.txt")
+        };
+        string Resolve(string path)
+        {
+            calls.Add(path);
+            return map.GetValueOrDefault(path, path);
+        }
+
+        var snapshot = Porcelain.Parse("repo", 1, Headers +
+            "? top.txt\0" +
+            "? src/NewFile.TXT\0" +
+            "1 .M N... a b c d e src/tracked.txt\0" +
+            "1 D. N... a b c d e src/same.txt\0? src/same.txt\0" +
+            "2 R. N... a b c d e R100 src/to.txt\0src/from.txt\0",
+            Resolve).Snapshot!;
+
+        Assert.DoesNotContain(Path.Combine("Repo", "top.txt"), calls);
+        Assert.DoesNotContain(Path.Combine("Repo", "src", "NewFile.TXT"), calls);
+        Assert.Contains(Path.Combine("Repo", "src"), calls);
+        Assert.Contains(Path.Combine("Repo", "src", "tracked.txt"), calls);
+        Assert.Contains(Path.Combine("Repo", "src", "same.txt"), calls);
+        Assert.Contains(Path.Combine("Repo", "src", "to.txt"), calls);
+        Assert.Contains(Path.Combine("Repo", "src", "from.txt"), calls);
+        Assert.Equal([Path.Combine("Repo", "Src", "NewFile.TXT"), Path.Combine("Repo", "top.txt")],
+            snapshot.Files(GitGroup.Unversioned).Select(file => file.FullPath));
+        Assert.Equal([Path.Combine("Repo", "Src", "Same.txt"), Path.Combine("Repo", "Src", "To.txt"), Path.Combine("Repo", "Src", "Tracked.txt")],
+            snapshot.Files(GitGroup.Changes).Select(file => file.FullPath));
+        Assert.Equal('?', snapshot.Marker(Path.Combine("Repo", "Src", "NewFile.TXT")));
+    }
+
     private static GitStatus Status(params GitChange[] changes) => new(GitState.Ready, new("repo", 1, "main", null, changes));
 }

@@ -5,31 +5,38 @@ public sealed partial class ReadingSession
     private readonly IGitStatusReader? _git;
     private readonly CancellationTokenSource _gitLifetime = new();
     private TaskCompletionSource _gitSignal = NewSignal();
-    private Task<GitStatus>? _gitRead;
+    private Task<GitReadResult>? _gitRead;
     private Task? _gitDelay;
     private long _nextBackgroundRead;
     private bool _gitRepeat;
     private long _gitContext;
     private long _readContext;
+    private long _gitBoundary;
+    private long _readBoundary;
+    private long _confirmedBoundary;
     private long? _refreshStarted;
     private long _gitGeneration;
     private OpenCheck? _openCheck;
     private (SessionFocus Focus, bool Changes) _returnTo;
 
+    private sealed record GitReadResult(GitStatus Status, Dictionary<string, string>? RemappedPaths);
     private sealed record OpenCheck(string Path, Task<ReadError?> Task, CancellationTokenSource Cancellation);
 
     public GitChanges Changes { get; } = new();
     public bool ShowingChanges { get; private set; }
     public ReadError? OpenError { get; private set; }
     public Task? GitSignal => _git is null ? null : _gitSignal.Task;
+    private bool BoundaryUnconfirmed => Volatile.Read(ref _gitBoundary) != _confirmedBoundary;
 
     public bool IsModified(string path) => FindTab(path)?.IsModified == true;
 
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     private void SignalGit(GitSignalKind kind)
     {
-        if (kind == GitSignalKind.Context)
+        if (kind is GitSignalKind.Context or GitSignalKind.Boundary)
             Interlocked.Increment(ref _gitContext);
+        if (kind == GitSignalKind.Boundary)
+            Interlocked.Increment(ref _gitBoundary);
         Volatile.Read(ref _gitSignal).TrySetResult();
     }
 
@@ -57,12 +64,152 @@ public sealed partial class ReadingSession
             _nextBackgroundRead = Environment.TickCount64 + 350;
         _gitDelay = null;
         _readContext = Volatile.Read(ref _gitContext);
+        _readBoundary = Volatile.Read(ref _gitBoundary);
         _refreshStarted ??= _clock.GetTimestamp();
-        _gitRead = _git.ReadAsync(Root, ++_gitGeneration, _reader.CreatePathResolver(_gitLifetime.Token), _gitLifetime.Token);
+        _gitRead = ReadGitAsync(Root, ++_gitGeneration, _reader.CreatePathResolver(_gitLifetime.Token), _gitLifetime.Token);
+    }
+
+    private Task<GitReadResult> ReadGitAsync(
+        string root,
+        long generation,
+        Func<string, string>? resolvePath,
+        CancellationToken token)
+    {
+        string[]? tabPaths = null;
+        string[]? treePaths = null;
+        if (resolvePath is not null)
+        {
+            var openCount = _tabs.Count + (Preview is { SourceTab: null } ? 1 : 0);
+            if (openCount > 0)
+            {
+                tabPaths = new string[openCount];
+                for (var i = 0; i < _tabs.Count; i++)
+                    tabPaths[i] = _tabs[i].Path;
+                if (Preview is { SourceTab: null } preview)
+                    tabPaths[^1] = preview.Path;
+            }
+            if (_treeRows.Count > 0)
+            {
+                treePaths = new string[_treeRows.Count];
+                for (var i = 0; i < _treeRows.Count; i++)
+                    treePaths[i] = _treeRows[i].Entry.Path;
+            }
+        }
+
+        return _git!.ReadAsync(root, generation, resolvePath, token).ContinueWith(
+            completed =>
+            {
+                if (!completed.IsCompletedSuccessfully)
+                {
+                    if (completed.IsFaulted)
+                        _ = completed.Exception;
+                    return new GitReadResult(new(GitState.Failed), null);
+                }
+
+                var status = completed.Result;
+                var remapped = resolvePath is not null && status.Snapshot is { } snapshot
+                    ? ReconcilePaths(snapshot, resolvePath, tabPaths, treePaths)
+                    : null;
+                return new GitReadResult(status, remapped);
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private static Dictionary<string, string>? ReconcilePaths(
+        GitSnapshot snapshot,
+        Func<string, string> resolvePath,
+        string[]? tabPaths,
+        string[]? treePaths)
+    {
+        Dictionary<string, string>? remapped = null;
+        if (tabPaths is not null)
+        {
+            foreach (var path in tabPaths)
+            {
+                var resolved = resolvePath(path);
+                if (resolved == path)
+                    continue;
+                remapped ??= new(StringComparer.Ordinal);
+                remapped[path] = resolved;
+                for (var (oldDir, newDir) = (Path.GetDirectoryName(path), Path.GetDirectoryName(resolved));
+                    oldDir is not null && newDir is not null && oldDir != newDir;
+                    oldDir = Path.GetDirectoryName(oldDir), newDir = Path.GetDirectoryName(newDir))
+                {
+                    remapped[oldDir] = newDir;
+                }
+            }
+        }
+
+        if (treePaths is not null && snapshot.CreateCaseInsensitivePaths() is { } candidates)
+        {
+            foreach (var path in treePaths)
+            {
+                if (remapped is not null && remapped.ContainsKey(path))
+                    continue;
+                if (snapshot.ContainsExactPath(path) || !candidates.Contains(path))
+                    continue;
+                var resolved = resolvePath(path);
+                if (resolved != path)
+                    (remapped ??= new(StringComparer.Ordinal))[path] = resolved;
+            }
+        }
+
+        return remapped;
+    }
+
+    private void ApplyRemappedPaths(Dictionary<string, string> remapped)
+    {
+        var contentChanged = false;
+        for (var i = 0; i < _tabs.Count; i++)
+        {
+            var tab = _tabs[i];
+            if (remapped.TryGetValue(tab.Path, out var resolved) && FindTab(resolved) is null)
+            {
+                tab.UpdatePath(Path.GetFileName(resolved), resolved, Path.GetRelativePath(Root, resolved));
+                contentChanged = true;
+            }
+        }
+
+        if (Preview is not null && remapped.TryGetValue(Preview.Path, out var previewResolved))
+        {
+            Preview.UpdatePath(previewResolved, Path.GetRelativePath(Root, previewResolved));
+            contentChanged = true;
+        }
+
+        for (var i = 0; i < _treeRows.Count; i++)
+        {
+            var node = _treeRows[i];
+            if (remapped.TryGetValue(node.Entry.Path, out var resolved) && !HasSiblingWithPath(node, resolved))
+                node.UpdatePath(Path.GetFileName(resolved), resolved, Path.GetRelativePath(Root, resolved));
+            else if (node.Parent is { } parent)
+            {
+                var expected = Path.Combine(parent.Entry.Path, node.Entry.Name);
+                if (node.Entry.Path != expected && !HasSiblingWithPath(node, expected))
+                    node.UpdatePath(node.Entry.Name, expected, Path.Combine(parent.RelativePath, node.Entry.Name));
+            }
+        }
+
+        if (contentChanged)
+            ContentVersion++;
+    }
+
+    private bool HasSiblingWithPath(TreeNode node, string path)
+    {
+        var siblings = node.Parent?.Children ?? _rootNodes;
+        for (var i = 0; i < siblings.Count; i++)
+        {
+            if (!ReferenceEquals(siblings[i], node) && siblings[i].Entry.Path == path)
+                return true;
+        }
+        return false;
     }
 
     private bool UpdateGit()
     {
+        if (BoundaryUnconfirmed)
+            CancelOpen();
         if (_gitSignal.Task.IsCompleted)
         {
             Interlocked.Exchange(ref _gitSignal, NewSignal());
@@ -95,13 +242,21 @@ public sealed partial class ReadingSession
         else
             _refreshStarted = null;
 
-        var status = read.IsCompletedSuccessfully ? read.Result : new GitStatus(GitState.Failed);
+        var result = read.IsCompletedSuccessfully ? read.Result : new GitReadResult(new(GitState.Failed), null);
+        var status = result.Status;
         if (status.Snapshot is { } snapshot && snapshot.Generation != _gitGeneration)
             return false;
 
+        if (result.RemappedPaths is { Count: > 0 } remapped)
+            ApplyRemappedPaths(remapped);
+
+        var boundaryChanged = _readBoundary != _confirmedBoundary;
+        if (status.State != GitState.Failed)
+            _confirmedBoundary = _readBoundary;
+
         var old = Changes.Selected?.FullPath;
-        Changes.Apply(status, repeat);
-        if (Changes.Selected?.FullPath != old)
+        Changes.Apply(status, repeat, resetOnFailure: boundaryChanged);
+        if (Changes.Selected?.FullPath != old || BoundaryUnconfirmed)
             CancelOpen();
         TreeVersion++;
         return true;
@@ -158,7 +313,7 @@ public sealed partial class ReadingSession
 
     public bool OpenChange()
     {
-        if (Focus != SessionFocus.Changes || Changes.Selected is not { } file || _close is not null)
+        if (Focus != SessionFocus.Changes || Changes.Selected is not { } file || _close is not null || BoundaryUnconfirmed)
             return false;
 
         CancelReveal();
@@ -180,7 +335,7 @@ public sealed partial class ReadingSession
         _pendingDirty = true;
         if (check.Task.IsFaulted)
             _ = check.Task.Exception;
-        if (Focus != SessionFocus.Changes || Changes.Selected?.FullPath != check.Path)
+        if (Focus != SessionFocus.Changes || Changes.Selected?.FullPath != check.Path || BoundaryUnconfirmed)
             return false;
         OpenError = check.Task.IsCompletedSuccessfully ? check.Task.Result : ReadError.ReadFailed;
         if (OpenError is not null)

@@ -33,13 +33,13 @@ public sealed class GitChanges
         throw new ArgumentOutOfRangeException(nameof(index));
     }
 
-    internal void Apply(GitStatus status, bool refreshing = false)
+    internal void Apply(GitStatus status, bool refreshing = false, bool resetOnFailure = false)
     {
         State = status.State;
         IsRefreshing = refreshing && status.Snapshot is not null;
         if (State == GitState.Failed)
         {
-            if (status.Root is { } root && Snapshot is not null && Snapshot.Root != root)
+            if (Snapshot is not null && (resetOnFailure || (status.Root is { } root && Snapshot.Root != root)))
             {
                 Snapshot = null;
                 SelectedIndex = -1;

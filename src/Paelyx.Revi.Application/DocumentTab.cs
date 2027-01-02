@@ -16,9 +16,9 @@ public sealed partial class DocumentTab
         _onViewChanged = onViewChanged;
     }
 
-    public string Name { get; }
-    public string Path { get; }
-    public string RelativePath { get; }
+    public string Name { get; private set; }
+    public string Path { get; private set; }
+    public string RelativePath { get; private set; }
     public FilePreview? Content { get; private set; }
     internal Guid DocumentId { get; private set; } = Guid.NewGuid();
     internal DocumentSnapshot? Snapshot => Content is null ? null : new(DocumentId, Revision, Content);
@@ -73,4 +73,11 @@ public sealed partial class DocumentTab
     }
 
     internal void ClearPendingRead() => PendingReadId = null;
+
+    internal void UpdatePath(string name, string path, string relativePath)
+    {
+        Name = name;
+        Path = path;
+        RelativePath = relativePath;
+    }
 }

@@ -12,12 +12,10 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
     private readonly Lock _gate = new();
     private volatile Repository? _repository;
     private string? _outsideDirectory;
+    private bool _watchingIncompleteGit;
     private bool _disposed;
 
     public event Action<GitSignalKind>? Changed;
-
-    public Task<GitStatus> ReadAsync(string projectRoot, long generation, CancellationToken token) =>
-        ReadAsync(projectRoot, generation, resolvePath: null, token);
 
     public Task<GitStatus> ReadAsync(
         string projectRoot,
@@ -38,14 +36,16 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
             var repo = _repository;
             if (repo?.Directory != directory)
             {
-                var hadGit = Path.Exists(Path.Combine(directory, ".git"));
+                var metadata = Path.Combine(directory, ".git");
+                var hadGit = Path.Exists(metadata);
+                var hadMetadata = HasGitMetadata(metadata);
                 var discovery = await RunAsync(directory, token, "rev-parse", "--path-format=absolute", "--show-toplevel",
                     "--git-path", "index", "--git-path", "HEAD", "--git-common-dir").ConfigureAwait(false);
                 if (discovery.Exit != 0)
                 {
                     var failure = Failure(discovery.Error);
                     if (failure.State == GitState.OutsideRepository)
-                        WatchOutside(directory, hadGit, token);
+                        WatchOutside(directory, hadGit, hadMetadata, token);
                     return failure;
                 }
 
@@ -67,7 +67,10 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
             _repository = null;
             var statusFailure = Failure(result.Error, discoveredRoot);
             if (statusFailure.State == GitState.OutsideRepository)
-                WatchOutside(directory, Path.Exists(Path.Combine(directory, ".git")), token);
+            {
+                var metadata = Path.Combine(directory, ".git");
+                WatchOutside(directory, Path.Exists(metadata), HasGitMetadata(metadata), token);
+            }
             return statusFailure;
         }
         catch (Win32Exception error) when (error.NativeErrorCode == 2)
@@ -194,7 +197,7 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
                     || (old is not null && boundaries.Contains(old)))
                 {
                     _repository = null;
-                    Changed?.Invoke(GitSignalKind.Context);
+                    Changed?.Invoke(GitSignalKind.Boundary);
                 }
                 else if (BranchChanged(path) || (old is not null && BranchChanged(old)))
                     Changed?.Invoke(GitSignalKind.Context);
@@ -204,59 +207,142 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
         }
     }
 
-    private void WatchOutside(string directory, bool hadGit, CancellationToken token)
+    private static bool HasGitMetadata(string metadata) =>
+        Directory.Exists(metadata)
+            ? File.Exists(Path.Combine(metadata, "HEAD"))
+                && Directory.Exists(Path.Combine(metadata, "objects"))
+                && Directory.Exists(Path.Combine(metadata, "refs"))
+            : File.Exists(metadata);
+
+    private static bool IsMetadataEntry(string? name) =>
+        name is not null && (name.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("objects", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("refs", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("commondir", StringComparison.OrdinalIgnoreCase));
+
+    private void WatchOutside(string directory, bool hadGit, bool hadMetadata, CancellationToken token)
     {
         var appeared = false;
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_outsideDirectory == directory && _watchers.Count > 0)
-                return;
-
-            StopWatching();
-            if (!Directory.Exists(directory))
-                return;
 
             var metadata = Path.Combine(directory, ".git");
-            FileSystemWatcher? watcher = null;
-            try
+            var hasGitDir = Directory.Exists(metadata);
+            var hasGitFile = !hasGitDir && File.Exists(metadata);
+            var watchIncomplete = hasGitDir || hasGitFile;
+            if (_outsideDirectory == directory && _watchers.Count > 0 && _watchingIncompleteGit == watchIncomplete)
             {
-                watcher = new FileSystemWatcher(directory, ".git")
+                appeared = (!hadGit && Path.Exists(metadata)) || (!hadMetadata && HasGitMetadata(metadata));
+            }
+            else
+            {
+                StopWatching();
+                if (!Directory.Exists(directory))
+                    return;
+
+                FileSystemWatcher? dirWatcher = null;
+                FileSystemWatcher? gitWatcher = null;
+                try
                 {
-                    IncludeSubdirectories = false,
-                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName
-                };
-                watcher.Created += OnOutsideChange;
-                watcher.Renamed += OnOutsideChange;
-                watcher.Error += (_, _) =>
+                    dirWatcher = new FileSystemWatcher(directory, ".git")
+                    {
+                        IncludeSubdirectories = false,
+                        NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size
+                    };
+                    dirWatcher.Created += OnOutsideChange;
+                    dirWatcher.Renamed += OnOutsideChange;
+                    if (watchIncomplete)
+                    {
+                        dirWatcher.Deleted += OnOutsideChange;
+                        dirWatcher.Changed += OnOutsideChange;
+                    }
+                    dirWatcher.Error += OnOutsideError;
+                    dirWatcher.EnableRaisingEvents = true;
+                    _watchers.Add(dirWatcher);
+                    dirWatcher = null;
+
+                    if (hasGitDir)
+                    {
+                        gitWatcher = new FileSystemWatcher(metadata)
+                        {
+                            IncludeSubdirectories = false,
+                            NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite
+                        };
+                        gitWatcher.Created += OnMetadataChange;
+                        gitWatcher.Renamed += OnMetadataChange;
+                        gitWatcher.Changed += OnMetadataChange;
+                        gitWatcher.Error += OnOutsideError;
+                        gitWatcher.EnableRaisingEvents = true;
+                        _watchers.Add(gitWatcher);
+                        gitWatcher = null;
+                    }
+
+                    _outsideDirectory = directory;
+                    _watchingIncompleteGit = watchIncomplete;
+                    appeared = (!hadGit && Path.Exists(metadata)) || (!hadMetadata && HasGitMetadata(metadata));
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception or ArgumentException)
+                {
+                    dirWatcher?.Dispose();
+                    gitWatcher?.Dispose();
+                    if (_watchers.Count > 0)
+                    {
+                        _outsideDirectory = directory;
+                        _watchingIncompleteGit = false;
+                    }
+                }
+
+                void OnOutsideChange(object sender, FileSystemEventArgs args)
+                {
+                    var old = (args as RenamedEventArgs)?.OldFullPath;
+                    var matches = args.FullPath.Equals(metadata, StringComparison.OrdinalIgnoreCase)
+                        || (old is not null && old.Equals(metadata, StringComparison.OrdinalIgnoreCase));
+                    if (!matches)
+                        return;
+                    if (args.ChangeType == WatcherChangeTypes.Changed && Directory.Exists(metadata))
+                        return;
+                    if (args.ChangeType == WatcherChangeTypes.Deleted
+                        || (old is not null && old.Equals(metadata, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        lock (_gate)
+                            ReleaseIncompleteGitWatcher();
+                    }
+                    Changed?.Invoke(GitSignalKind.Context);
+                }
+
+                void OnMetadataChange(object sender, FileSystemEventArgs args)
+                {
+                    var oldName = (args as RenamedEventArgs)?.OldName;
+                    if (IsMetadataEntry(args.Name) || IsMetadataEntry(oldName))
+                        Changed?.Invoke(GitSignalKind.Context);
+                }
+
+                void OnOutsideError(object sender, ErrorEventArgs args)
                 {
                     lock (_gate)
+                    {
                         _outsideDirectory = null;
+                        _watchingIncompleteGit = false;
+                    }
                     Changed?.Invoke(GitSignalKind.Context);
-                };
-                watcher.EnableRaisingEvents = true;
-                _watchers.Add(watcher);
-                _outsideDirectory = directory;
-                watcher = null;
-                appeared = !hadGit && Path.Exists(metadata);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception or ArgumentException)
-            {
-                watcher?.Dispose();
-            }
-
-            void OnOutsideChange(object sender, FileSystemEventArgs args)
-            {
-                var old = (args as RenamedEventArgs)?.OldFullPath;
-                if (args.FullPath.Equals(metadata, StringComparison.OrdinalIgnoreCase)
-                    || (old is not null && old.Equals(metadata, StringComparison.OrdinalIgnoreCase)))
-                    Changed?.Invoke(GitSignalKind.Context);
+                }
             }
         }
 
         if (appeared)
             Changed?.Invoke(GitSignalKind.Context);
+    }
+
+    private void ReleaseIncompleteGitWatcher()
+    {
+        if (_watchers.Count > 1)
+        {
+            _watchers[1].Dispose();
+            _watchers.RemoveAt(1);
+        }
+        _watchingIncompleteGit = false;
     }
 
     private void StopWatching()
@@ -266,6 +352,7 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
         _watchers.Clear();
         _repository = null;
         _outsideDirectory = null;
+        _watchingIncompleteGit = false;
     }
 
     public void Dispose()
