@@ -8,10 +8,16 @@ public sealed class GitSnapshot
     private readonly Dictionary<string, (GitGroup Group, int Index)> _renames = new(StringComparer.Ordinal);
     private readonly Dictionary<GitGroup, List<GitFile>> _groups = [];
 
-    public GitSnapshot(string root, long generation, string? branch, string? head, IEnumerable<GitChange> changes)
+    public GitSnapshot(
+        string root,
+        long generation,
+        string? branch,
+        string? head,
+        IEnumerable<GitChange> changes,
+        Func<string, string>? resolvePath = null)
     {
         ArgumentNullException.ThrowIfNull(changes);
-        Root = root;
+        Root = resolvePath is null ? root : resolvePath(root);
         Generation = generation;
         Branch = branch;
         Head = head;
@@ -21,7 +27,7 @@ public sealed class GitSnapshot
         {
             if (change.WorkTree == '!' && !change.Conflict)
             {
-                _ignored.Add(FullPath(change.Path.TrimEnd('/')));
+                _ignored.Add(FullPath(change.Path.TrimEnd('/'), resolvePath));
                 continue;
             }
 
@@ -69,11 +75,11 @@ public sealed class GitSnapshot
             {
                 label = $"{origin} → {path}";
                 _renames[origin] = location;
-                Mark(FullPath(origin), change.Marker);
+                Mark(FullPath(origin, resolvePath), change.Marker);
             }
 
-            var fullPath = FullPath(path);
-            files.Add(new(root, generation, change, fullPath, label));
+            var fullPath = FullPath(path, resolvePath);
+            files.Add(new(Root, generation, change, fullPath, label));
             Mark(fullPath, change.Marker);
         }
     }
@@ -88,7 +94,11 @@ public sealed class GitSnapshot
     internal bool Locate(string path, out (GitGroup Group, int Index) location) =>
         _locations.TryGetValue(path, out location) || _renames.TryGetValue(path, out location);
 
-    private string FullPath(string path) => Path.Combine(Root, path.Replace('/', Path.DirectorySeparatorChar));
+    private string FullPath(string path, Func<string, string>? resolvePath)
+    {
+        var full = Path.Combine(Root, path.Replace('/', Path.DirectorySeparatorChar));
+        return resolvePath is null ? full : resolvePath(full);
+    }
 
     private void Mark(string path, char marker)
     {

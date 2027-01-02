@@ -11,38 +11,64 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
     private readonly List<FileSystemWatcher> _watchers = [];
     private readonly Lock _gate = new();
     private volatile Repository? _repository;
+    private string? _outsideDirectory;
     private bool _disposed;
 
     public event Action<GitSignalKind>? Changed;
 
     public Task<GitStatus> ReadAsync(string projectRoot, long generation, CancellationToken token) =>
-        Task.Run(() => ReadStatusAsync(projectRoot, generation, token), token);
+        ReadAsync(projectRoot, generation, resolvePath: null, token);
 
-    private async Task<GitStatus> ReadStatusAsync(string directory, long generation, CancellationToken token)
+    public Task<GitStatus> ReadAsync(
+        string projectRoot,
+        long generation,
+        Func<string, string>? resolvePath,
+        CancellationToken token) =>
+        Task.Run(() => ReadStatusAsync(projectRoot, generation, resolvePath, token), token);
+
+    private async Task<GitStatus> ReadStatusAsync(
+        string directory,
+        long generation,
+        Func<string, string>? resolvePath,
+        CancellationToken token)
     {
+        string? discoveredRoot = null;
         try
         {
             var repo = _repository;
             if (repo?.Directory != directory)
             {
+                var hadGit = Path.Exists(Path.Combine(directory, ".git"));
                 var discovery = await RunAsync(directory, token, "rev-parse", "--path-format=absolute", "--show-toplevel",
                     "--git-path", "index", "--git-path", "HEAD", "--git-common-dir").ConfigureAwait(false);
                 if (discovery.Exit != 0)
-                    return Failure(discovery.Error);
+                {
+                    var failure = Failure(discovery.Error);
+                    if (failure.State == GitState.OutsideRepository)
+                        WatchOutside(directory, hadGit, token);
+                    return failure;
+                }
 
                 var paths = discovery.Output.TrimEnd('\r', '\n').Split('\n');
                 if (paths.Length != 4 || paths.Any(path => !Path.IsPathFullyQualified(path)))
                     return new(GitState.Failed);
 
                 repo = new Repository(directory, Normalize(paths[0]), Normalize(paths[1]), Normalize(paths[2]), Normalize(paths[3]));
+                discoveredRoot = resolvePath is null ? repo.Root : resolvePath(repo.Root);
                 Watch(repo, token);
             }
+            else
+                discoveredRoot = resolvePath is null ? repo.Root : resolvePath(repo.Root);
+
             var result = await RunAsync(repo.Root, token, "status", "--porcelain=v2", "-z", "--branch",
                 "--untracked-files=all", "--ignored=matching", "--renames").ConfigureAwait(false);
             if (result.Exit == 0)
-                return Porcelain.Parse(repo.Root, generation, result.Output);
+                return Porcelain.Parse(discoveredRoot, generation, result.Output, resolvePath);
             _repository = null;
-            return Failure(result.Error);
+            var statusFailure = Failure(result.Error, discoveredRoot);
+            if (statusFailure.State == GitState.OutsideRepository)
+                WatchOutside(directory, Path.Exists(Path.Combine(directory, ".git")), token);
+            return statusFailure;
         }
         catch (Win32Exception error) when (error.NativeErrorCode == 2)
         {
@@ -50,14 +76,16 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
         }
         catch (Exception error) when (error is IOException or InvalidDataException or Win32Exception or UnauthorizedAccessException)
         {
-            return new(GitState.Failed);
+            return new(GitState.Failed, Root: discoveredRoot);
         }
     }
 
     private static string Normalize(string path) => Path.GetFullPath(path.TrimEnd('\r'));
 
-    private static GitStatus Failure(string error) => new(error.Contains("not a git repository", StringComparison.Ordinal)
-        ? GitState.OutsideRepository : GitState.Failed);
+    private static GitStatus Failure(string error, string? root = null) => new(
+        error.Contains("not a git repository", StringComparison.Ordinal)
+            ? GitState.OutsideRepository : GitState.Failed,
+        Root: root);
 
     private async Task<(int Exit, string Output, string Error)> RunAsync(string directory, CancellationToken token, params string[] args)
     {
@@ -176,12 +204,68 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
         }
     }
 
+    private void WatchOutside(string directory, bool hadGit, CancellationToken token)
+    {
+        var appeared = false;
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_outsideDirectory == directory && _watchers.Count > 0)
+                return;
+
+            StopWatching();
+            if (!Directory.Exists(directory))
+                return;
+
+            var metadata = Path.Combine(directory, ".git");
+            FileSystemWatcher? watcher = null;
+            try
+            {
+                watcher = new FileSystemWatcher(directory, ".git")
+                {
+                    IncludeSubdirectories = false,
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName
+                };
+                watcher.Created += OnOutsideChange;
+                watcher.Renamed += OnOutsideChange;
+                watcher.Error += (_, _) =>
+                {
+                    lock (_gate)
+                        _outsideDirectory = null;
+                    Changed?.Invoke(GitSignalKind.Context);
+                };
+                watcher.EnableRaisingEvents = true;
+                _watchers.Add(watcher);
+                _outsideDirectory = directory;
+                watcher = null;
+                appeared = !hadGit && Path.Exists(metadata);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception or ArgumentException)
+            {
+                watcher?.Dispose();
+            }
+
+            void OnOutsideChange(object sender, FileSystemEventArgs args)
+            {
+                var old = (args as RenamedEventArgs)?.OldFullPath;
+                if (args.FullPath.Equals(metadata, StringComparison.OrdinalIgnoreCase)
+                    || (old is not null && old.Equals(metadata, StringComparison.OrdinalIgnoreCase)))
+                    Changed?.Invoke(GitSignalKind.Context);
+            }
+        }
+
+        if (appeared)
+            Changed?.Invoke(GitSignalKind.Context);
+    }
+
     private void StopWatching()
     {
         foreach (var watcher in _watchers)
             watcher.Dispose();
         _watchers.Clear();
         _repository = null;
+        _outsideDirectory = null;
     }
 
     public void Dispose()

@@ -4,7 +4,7 @@ namespace Paelyx.Revi.Git;
 
 internal static class Porcelain
 {
-    public static GitStatus Parse(string root, long generation, string output)
+    public static GitStatus Parse(string root, long generation, string output, Func<string, string>? resolvePath = null)
     {
         if (!output.EndsWith('\0'))
             throw new InvalidDataException();
@@ -49,8 +49,8 @@ internal static class Porcelain
 
         if (string.IsNullOrEmpty(branch) || string.IsNullOrEmpty(oid))
             throw new InvalidDataException();
-        var snapshot = new GitSnapshot(root, generation, branch == "(detached)" ? null : branch, oid == "(initial)" ? null : oid, entries);
-        return new(snapshot.Count == 0 ? GitState.Clean : GitState.Ready, snapshot);
+        var snapshot = new GitSnapshot(root, generation, branch == "(detached)" ? null : branch, oid == "(initial)" ? null : oid, entries, resolvePath);
+        return new(snapshot.Count == 0 ? GitState.Clean : GitState.Ready, snapshot, snapshot.Root);
     }
 
     private static string CheckPath(string path)

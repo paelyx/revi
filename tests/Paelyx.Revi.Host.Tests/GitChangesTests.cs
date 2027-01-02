@@ -86,5 +86,49 @@ public sealed class GitChangesTests
         Assert.Equal("remaining", list.Selected!.Change.Path);
     }
 
+    [Fact]
+    public void Parse_UsesPathResolverForWorkingPathsAndMarkersWhileKeepingGitKey()
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["repo"] = "Repo",
+            [Path.Combine("Repo", "src", "readme.txt")] = Path.Combine("Repo", "Src", "Readme.txt"),
+            [Path.Combine("Repo", "cache")] = Path.Combine("Repo", "Cache")
+        };
+        var snapshot = Porcelain.Parse("repo", 1, Headers + "1 .M N... a b c d e src/readme.txt\0! cache/\0",
+            path => map.GetValueOrDefault(path, path)).Snapshot!;
+
+        var file = Assert.Single(snapshot.Files(GitGroup.Changes));
+        Assert.Equal("Repo", snapshot.Root);
+        Assert.Equal("Repo", file.Root);
+        Assert.Equal("src/readme.txt", file.Change.Path);
+        Assert.Equal(Path.Combine("Repo", "Src", "Readme.txt"), file.FullPath);
+        Assert.Equal('M', snapshot.Marker(Path.Combine("Repo", "Src", "Readme.txt")));
+        Assert.Equal('M', snapshot.Marker(Path.Combine("Repo", "Src")));
+        Assert.Equal('I', snapshot.Marker(Path.Combine("Repo", "Cache", "nested")));
+    }
+
+    [Fact]
+    public void Apply_FailureInDifferentRepository_ClearsStaleSnapshotAndSelection()
+    {
+        var list = new GitChanges();
+        list.Apply(new(GitState.Ready, new("parent", 1, "parent", null, [new("other.txt", '.', 'M')]), "parent"));
+        Assert.Equal("other.txt", list.Selected!.Change.Path);
+
+        list.Apply(new(GitState.Failed, Root: "parent"));
+        Assert.True(list.IsStale);
+        Assert.Equal("other.txt", list.Selected!.Change.Path);
+
+        list.Apply(new(GitState.Failed, Root: "child"));
+        Assert.Equal(GitState.Failed, list.State);
+        Assert.False(list.IsStale);
+        Assert.Null(list.Snapshot);
+        Assert.Null(list.Selected);
+        Assert.Equal(0, list.RowCount);
+
+        list.Apply(new(GitState.Ready, new("child", 2, "child", null, [new("a.txt", 'A', '.')]), "child"));
+        Assert.Equal("a.txt", list.Selected!.Change.Path);
+    }
+
     private static GitStatus Status(params GitChange[] changes) => new(GitState.Ready, new("repo", 1, "main", null, changes));
 }

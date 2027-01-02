@@ -22,5 +22,5 @@ internal sealed class ControlledGit : IGitStatusReader
     public void Finish(string root, params GitChange[] changes) =>
         _reads[^1].SetResult(new(GitState.Ready, new(root, Count, $"branch-{Count}", null, changes)));
 
-    public void Fail() => _reads[^1].SetResult(new(GitState.Failed));
+    public void Fail(string? root = null) => _reads[^1].SetResult(new(GitState.Failed, Root: root));
 }

@@ -9,4 +9,6 @@ public interface IProjectReader
     Task<ReadError?> CheckFileAsync(string path, CancellationToken token);
 
     Task<FilePreview> ReadFileAsync(string path, CancellationToken token);
+
+    Func<string, string>? CreatePathResolver(CancellationToken token) => null;
 }

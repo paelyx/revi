@@ -58,7 +58,7 @@ public sealed partial class ReadingSession
         _gitDelay = null;
         _readContext = Volatile.Read(ref _gitContext);
         _refreshStarted ??= _clock.GetTimestamp();
-        _gitRead = _git.ReadAsync(Root, ++_gitGeneration, _gitLifetime.Token);
+        _gitRead = _git.ReadAsync(Root, ++_gitGeneration, _reader.CreatePathResolver(_gitLifetime.Token), _gitLifetime.Token);
     }
 
     private bool UpdateGit()

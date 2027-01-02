@@ -181,6 +181,22 @@ public sealed class ProjectReaderTests
         Assert.Equal(ReadError.ReadFailed, await _reader.CheckFileAsync(path, CancellationToken.None));
     }
 
+    [Fact]
+    public void CreatePathResolver_ResolvesDiskCasingAndPreservesMissingLeaf()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using var data = new Fixture().WithDirectory("Src").WithFile(Path.Combine("Src", "Readme.txt"), "text");
+        if (!File.Exists(data.PathOf(Path.Combine("src", "readme.txt"))))
+            return;
+
+        var resolve = _reader.CreatePathResolver(CancellationToken.None);
+        Assert.NotNull(resolve);
+        Assert.Equal(data.PathOf(Path.Combine("Src", "Readme.txt")), resolve(data.PathOf(Path.Combine("src", "readme.txt"))));
+        Assert.Equal(data.PathOf(Path.Combine("Src", "deleted.txt")), resolve(data.PathOf(Path.Combine("src", "deleted.txt"))));
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory();
@@ -215,12 +231,12 @@ public sealed class ProjectReaderTests
 
         public void Dispose()
         {
-            foreach (var entry in _entries)
+            for (var i = _entries.Count - 1; i >= 0; i--)
             {
-                if (entry.IsDirectory)
-                    Directory.Delete(entry.Path);
+                if (_entries[i].IsDirectory)
+                    Directory.Delete(_entries[i].Path);
                 else
-                    File.Delete(entry.Path);
+                    File.Delete(_entries[i].Path);
             }
             _root.Delete();
         }

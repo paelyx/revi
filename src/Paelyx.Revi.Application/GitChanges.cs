@@ -38,7 +38,16 @@ public sealed class GitChanges
         State = status.State;
         IsRefreshing = refreshing && status.Snapshot is not null;
         if (State == GitState.Failed)
+        {
+            if (status.Root is { } root && Snapshot is not null && Snapshot.Root != root)
+            {
+                Snapshot = null;
+                SelectedIndex = -1;
+                RowCount = 0;
+                _collapsed.Clear();
+            }
             return;
+        }
 
         var selection = SelectedIndex < 0 ? default : Row(SelectedIndex);
         if (Snapshot?.Root != status.Snapshot?.Root)

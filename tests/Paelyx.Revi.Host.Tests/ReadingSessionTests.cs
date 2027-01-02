@@ -3573,6 +3573,34 @@ public sealed class ReadingSessionTests
         Assert.Equal("base", tab.Content!.Lines[0]);
     }
 
+    [Fact]
+    public void Git_FailureInDifferentRepository_ClearsSelectionAndCancelsPendingOpen()
+    {
+        var data = new Builder().WithFiles("a.txt");
+        var git = new ControlledGit();
+        using var session = new ReadingSession(data.Root, data, git: git);
+        session.UpdateReads();
+        git.Finish("parent", new GitChange("other.txt", '.', 'M'));
+        session.UpdateReads();
+        session.FocusChanges();
+        session.OpenChange();
+        Assert.Single(data.Checks);
+
+        git.Fail("child");
+        session.UpdateReads();
+
+        Assert.True(data.Checks[0].Token.IsCancellationRequested);
+        Assert.Equal(GitState.Failed, session.Changes.State);
+        Assert.False(session.Changes.IsStale);
+        Assert.Null(session.Changes.Snapshot);
+        Assert.Null(session.Changes.Selected);
+        Assert.False(session.OpenChange());
+        data.Checks[0].Source.SetResult(null);
+        session.UpdateReads();
+        Assert.Equal(SessionFocus.Changes, session.Focus);
+        Assert.Single(session.Tabs);
+    }
+
     private static ReadingSession Prepare(Builder data)
     {
         var session = new ReadingSession(data.Root, data);

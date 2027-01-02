@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using Paelyx.Revi.Application;
@@ -6,6 +7,9 @@ namespace Paelyx.Revi.FileSystem;
 
 public sealed class ProjectReader : IProjectReader
 {
+    private const int FindExInfoBasic = 1;
+    private const int FindExSearchNameMatch = 0;
+    private const uint DirectoryAttribute = 0x10;
     private static readonly UnicodeEncoding Utf16Le = new(false, false, true);
     private static readonly UnicodeEncoding Utf16Be = new(true, false, true);
     private static readonly UTF32Encoding Utf32Le = new(false, false, true);
@@ -19,6 +23,14 @@ public sealed class ProjectReader : IProjectReader
 
     public Task<FilePreview> ReadFileAsync(string path, CancellationToken token) =>
         Task.Run(() => ReadFile(path, token), token);
+
+    public Func<string, string>? CreatePathResolver(CancellationToken token)
+    {
+        if (!OperatingSystem.IsWindows())
+            return null;
+        var cache = new Dictionary<string, string>(StringComparer.Ordinal);
+        return path => MatchPathCase(path, directoriesOnly: false, cache, token);
+    }
 
     public Task<ReadError?> CheckFileAsync(string path, CancellationToken token) =>
         Task.Run<ReadError?>(() =>
@@ -45,7 +57,7 @@ public sealed class ProjectReader : IProjectReader
             var isDirectory = (File.GetAttributes(path) & FileAttributes.Directory) != 0;
             var root = isDirectory ? Path.TrimEndingDirectorySeparator(path) : Path.GetDirectoryName(path)!;
             if (resolveRoot && OperatingSystem.IsWindows())
-                root = MatchDirectoryCase(root, token);
+                root = MatchPathCase(root, directoriesOnly: true, cache: null, token);
             var entries = new List<ProjectEntry>();
             foreach (var item in new DirectoryInfo(root).EnumerateFileSystemInfos())
             {
@@ -66,35 +78,61 @@ public sealed class ProjectReader : IProjectReader
     }
 
     // Use the spelling on disk for the shared prefix of tree, tab and Git paths.
-    // Keep junctions intact and prefer exact matches in case-sensitive directories.
-    private static string MatchDirectoryCase(string path, CancellationToken token)
+    // Keep junctions intact and preserve distinct names in case-sensitive directories.
+    private static string MatchPathCase(string path, bool directoriesOnly, Dictionary<string, string>? cache, CancellationToken token)
     {
-        var root = Path.GetPathRoot(path)!;
-        if (root.Length == 3 && root[1] == ':')
-            root = root.ToUpperInvariant();
-        foreach (var name in path[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        var root = Path.GetPathRoot(path);
+        if (string.IsNullOrEmpty(root))
+            return path;
+        var current = root.Length == 3 && root[1] == ':' ? root.ToUpperInvariant() : root;
+        foreach (var name in path[root.Length..].Split(
+            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+            StringSplitOptions.RemoveEmptyEntries))
         {
             token.ThrowIfCancellationRequested();
-            var requested = Path.Combine(root, name);
-            var next = requested;
-            try
+            var requested = Path.Combine(current, name);
+            if (cache is not null && cache.TryGetValue(requested, out var cached))
             {
-                foreach (var match in Directory.EnumerateDirectories(root, name))
-                {
-                    if (match.Equals(requested, StringComparison.OrdinalIgnoreCase))
-                        next = match;
-                    if (match == requested)
-                        break;
-                }
+                current = cached;
+                continue;
             }
-            catch (Exception ex) when (MapError(ex) is not null)
+
+            current = MatchSegmentCase(current, name, requested, directoriesOnly);
+            if (cache is not null)
             {
-                // A traversable parent may not grant directory listing access.
+                cache[requested] = current;
+                cache[current] = current;
             }
-            root = next;
         }
-        return root;
+        return current;
     }
+
+    private static string MatchSegmentCase(string parent, string name, string requested, bool directoriesOnly)
+    {
+        if (name.AsSpan().ContainsAny('*', '?'))
+            return requested;
+
+        var handle = FindFirstFileExW(ToExtendedPath(requested), FindExInfoBasic, out var data, FindExSearchNameMatch, 0, 0);
+        if (handle == -1)
+            return requested;
+        try
+        {
+            if (directoriesOnly && (data.Attributes & DirectoryAttribute) == 0)
+                return requested;
+            return data.FileName.Equals(name, StringComparison.OrdinalIgnoreCase)
+                ? Path.Combine(parent, data.FileName)
+                : requested;
+        }
+        finally
+        {
+            FindClose(handle);
+        }
+    }
+
+    private static string ToExtendedPath(string path) =>
+        path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path
+        : path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..]
+        : @"\\?\" + path;
 
     private static FilePreview ReadFile(string path, CancellationToken token)
     {
@@ -194,4 +232,36 @@ public sealed class ProjectReader : IProjectReader
         IOException or ArgumentException or NotSupportedException => ReadError.ReadFailed,
         _ => null
     };
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct FindData
+    {
+        public uint Attributes;
+        public uint CreationTimeLow;
+        public uint CreationTimeHigh;
+        public uint LastAccessTimeLow;
+        public uint LastAccessTimeHigh;
+        public uint LastWriteTimeLow;
+        public uint LastWriteTimeHigh;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint Reserved0;
+        public uint Reserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string FileName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        public string AlternateFileName;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern nint FindFirstFileExW(
+        string fileName,
+        int infoLevelId,
+        out FindData findFileData,
+        int searchOp,
+        nint searchFilter,
+        int additionalFlags);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool FindClose(nint handle);
 }

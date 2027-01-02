@@ -963,6 +963,125 @@ public sealed class ReadingSessionIntegrationTests
         Assert.Equal(SessionFocus.Changes, session.Focus);
     }
 
+    [Fact]
+    public async Task Changes_TrackedFileCaseOnlyRename_ReusesTabPreservesEditsAndRevealsInTree()
+    {
+        using var repo = new Fixture().WithFile("readme.txt", "original").WithFile("z.txt", "other");
+        if (!File.Exists(repo.PathOf("Readme.txt")))
+            return;
+        Git(repo, "init", "-b", "main");
+        Git(repo, "add", ".");
+        Git(repo, "commit", "-m", "initial");
+        File.Move(repo.PathOf("readme.txt"), repo.PathOf("readme.tmp"));
+        File.Move(repo.PathOf("readme.tmp"), repo.PathOf("Readme.txt"));
+        File.WriteAllText(repo.PathOf("Readme.txt"), "changed");
+
+        using var git = new GitStatusReader();
+        using var session = new ReadingSession(repo.Root, new ProjectReader(), settings: new(false), git: git);
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal("Readme.txt", session.Selected!.Name);
+        Assert.Equal('M', session.Changes.Snapshot!.Marker(session.Selected.Path));
+        Assert.Equal("readme.txt", session.Changes.Selected!.Change.Path);
+        Assert.Equal(repo.PathOf("Readme.txt"), session.Changes.Selected.FullPath);
+
+        session.OpenSelected();
+        Assert.True(session.Insert("local "));
+        session.FocusChanges();
+        Assert.True(session.IsModified(session.Changes.Selected.FullPath));
+        session.OpenChange();
+        await WaitForPendingReadsAsync(session);
+        Assert.Same(Assert.Single(session.Tabs), session.Editor);
+        Assert.Equal("local changed", session.Editor!.Content!.Lines[0]);
+        Assert.Equal("changed", File.ReadAllText(repo.PathOf("Readme.txt")));
+
+        Assert.True(session.RevealActiveFile());
+        await WaitForPendingReadsAsync(session);
+        Assert.Null(session.RevealError);
+        Assert.Equal(SessionFocus.Tree, session.Focus);
+        Assert.Equal("Readme.txt", session.Selected!.Name);
+
+        using var gitFromF4 = new GitStatusReader();
+        using var sessionFromF4 = new ReadingSession(repo.PathOf("z.txt"), new ProjectReader(), settings: new(false), git: gitFromF4);
+        await WaitForPendingReadsAsync(sessionFromF4);
+        sessionFromF4.FocusChanges();
+        await WaitForPendingReadsAsync(sessionFromF4);
+        sessionFromF4.OpenChange();
+        await WaitForPendingReadsAsync(sessionFromF4);
+        Assert.Equal("Readme.txt", sessionFromF4.ActiveTab!.Name);
+        Assert.True(sessionFromF4.RevealActiveFile());
+        await WaitForPendingReadsAsync(sessionFromF4);
+        Assert.Null(sessionFromF4.RevealError);
+        Assert.Equal(SessionFocus.Tree, sessionFromF4.Focus);
+        Assert.Equal("Readme.txt", sessionFromF4.Selected!.Name);
+    }
+
+    [Fact]
+    public async Task Changes_BrokenNestedRepository_ClearsParentSnapshotBlocksOldF4AndRecovers()
+    {
+        using var repo = new Fixture().WithFile("Other.txt", "parent").WithFile("Src/a.txt", "child");
+        Git(repo, "init", "-b", "parent");
+        Git(repo, "add", ".");
+        Git(repo, "commit", "-m", "parent");
+        repo.WithFile("Other.txt", "parent-edited");
+
+        using var git = new GitStatusReader();
+        using var session = new ReadingSession(repo.PathOf("Src"), new ProjectReader(), git: git);
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal("parent", session.Changes.Snapshot!.Branch);
+        Assert.Equal("Other.txt", session.Changes.Selected!.Change.Path);
+        session.FocusChanges();
+        await WaitForPendingReadsAsync(session);
+
+        Git(repo, "-C", "Src", "init", "-b", "child");
+        Git(repo, "-C", "Src", "add", "a.txt");
+        var index = repo.PathOf("Src/.git/index");
+        var validIndex = File.ReadAllBytes(index);
+        File.WriteAllText(index, "bad");
+
+        session.FocusChanges();
+        await WaitForGitAsync(session, () => session.Changes.State == GitState.Failed && session.Changes.Snapshot is null);
+        Assert.False(session.Changes.IsStale);
+        Assert.Null(session.Changes.Selected);
+        Assert.False(session.OpenChange());
+        Assert.Single(session.Tabs);
+        Assert.Equal("a.txt", session.Tabs[0].Name);
+
+        File.WriteAllBytes(index, validIndex);
+        await WaitForGitAsync(session, () => session.Changes.Snapshot?.Branch == "child");
+        Assert.Equal(GitState.Ready, session.Changes.State);
+        Assert.Equal("a.txt", session.Changes.Selected!.Change.Path);
+        Assert.Equal('A', session.Changes.Selected.Change.Index);
+    }
+
+    [Fact]
+    public async Task Changes_OutsideRepository_DetectsInitialGitInitAndRenamedGitDirectory()
+    {
+        using var repo = new Fixture().WithFile("a.txt", "original");
+        using var git = new GitStatusReader();
+        using var session = new ReadingSession(repo.Root, new ProjectReader(), git: git);
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(GitState.OutsideRepository, session.Changes.State);
+        session.FocusChanges();
+        await WaitForPendingReadsAsync(session);
+        Assert.Equal(GitState.OutsideRepository, session.Changes.State);
+
+        Git(repo, "init", "-b", "main");
+        await WaitForGitAsync(session, () => session.Changes.State == GitState.Ready);
+        Assert.Equal("main", session.Changes.Snapshot!.Branch);
+        Assert.Equal("a.txt", session.Changes.Selected!.Change.Path);
+
+        repo.WithFile("b.txt", "second");
+        await WaitForGitAsync(session, () => session.Changes.Snapshot?.Count == 2);
+
+        Directory.Move(repo.PathOf(".git"), repo.PathOf("backup"));
+        await WaitForGitAsync(session, () => session.Changes.State == GitState.OutsideRepository);
+
+        Directory.Move(repo.PathOf("backup"), repo.PathOf(".git"));
+        await WaitForGitAsync(session, () => session.Changes.State == GitState.Ready);
+        Assert.Equal("main", session.Changes.Snapshot!.Branch);
+        Assert.Equal(2, session.Changes.Snapshot.Count);
+    }
+
     private static async Task WaitForGitAsync(ReadingSession session, Func<bool> done)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
