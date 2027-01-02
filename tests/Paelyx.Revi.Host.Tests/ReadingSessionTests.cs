@@ -3602,6 +3602,27 @@ public sealed class ReadingSessionTests
     }
 
     [Fact]
+    public void Git_PathCasingChanges_PreserveDistinctRootEntriesWhenTargetsCollide()
+    {
+        var data = new Builder();
+        foreach (var name in new[] { "a.txt", "A.txt", "b.txt", "B.TXT" })
+            data.WithFilePath(name, Path.Combine(data.Root, name));
+        data.ResolvePath = path => Path.GetFileName(path) switch
+        {
+            "a.txt" => Path.Combine(data.Root, "A.txt"),
+            "b.txt" or "B.TXT" => Path.Combine(data.Root, "B.txt"),
+            _ => path
+        };
+        var git = new ControlledGit();
+        using var session = new ReadingSession(data.Root, data, git: git);
+        session.UpdateReads();
+        git.Finish(data.Root, new GitChange("A.txt", '.', '?'), new GitChange("B.txt", '.', '?'));
+        session.UpdateReads();
+
+        Assert.Equal(["a.txt", "A.txt", "B.txt", "B.TXT"], session.TreeRows.Select(node => node.Entry.Name));
+    }
+
+    [Fact]
     public async Task Git_BoundarySignal_BlocksOldOpenCancelsPendingAndResetsSnapshotOnFailure()
     {
         var data = new Builder().WithFiles("a.txt");
@@ -3699,6 +3720,8 @@ public sealed class ReadingSessionTests
         private string? _requested;
 
         public string Root { get; } = "repo";
+        public Func<string, string>? ResolvePath { get; set; }
+        public Func<string, string>? CreatePathResolver(CancellationToken token) => ResolvePath;
         public List<(string Path, CancellationToken Token, TaskCompletionSource<ReadError?> Source)> Checks { get; } = [];
         public List<(string Path, CancellationToken Token, TaskCompletionSource<FilePreview> Source)> FileReads { get; } = [];
         public List<(string Path, CancellationToken Token, TaskCompletionSource<DirectoryListing> Source)> DirectoryReads { get; } = [];

@@ -178,32 +178,50 @@ public sealed partial class ReadingSession
             contentChanged = true;
         }
 
-        for (var i = 0; i < _treeRows.Count; i++)
-        {
-            var node = _treeRows[i];
-            if (remapped.TryGetValue(node.Entry.Path, out var resolved) && !HasSiblingWithPath(node, resolved))
-                node.UpdatePath(Path.GetFileName(resolved), resolved, Path.GetRelativePath(Root, resolved));
-            else if (node.Parent is { } parent)
-            {
-                var expected = Path.Combine(parent.Entry.Path, node.Entry.Name);
-                if (node.Entry.Path != expected && !HasSiblingWithPath(node, expected))
-                    node.UpdatePath(node.Entry.Name, expected, Path.Combine(parent.RelativePath, node.Entry.Name));
-            }
-        }
-
+        RemapTreePaths(_rootNodes, remapped);
         if (contentChanged)
             ContentVersion++;
     }
 
-    private bool HasSiblingWithPath(TreeNode node, string path)
+    private void RemapTreePaths(IReadOnlyList<TreeNode> siblings, Dictionary<string, string> remapped)
     {
-        var siblings = node.Parent?.Children ?? _rootNodes;
+        HashSet<string>? occupied = null;
         for (var i = 0; i < siblings.Count; i++)
         {
-            if (!ReferenceEquals(siblings[i], node) && siblings[i].Entry.Path == path)
-                return true;
+            var node = siblings[i];
+            var path = node.Entry.Path;
+            if (remapped.TryGetValue(path, out var resolved) && TryMove(path, resolved))
+            {
+                var leaf = Path.GetFileName(resolved.AsSpan());
+                var name = leaf.SequenceEqual(node.Entry.Name) ? node.Entry.Name : leaf.ToString();
+                node.UpdatePath(name, resolved, Path.GetRelativePath(Root, resolved));
+            }
+            else if (node.Parent is { } parent && !Path.GetDirectoryName(path.AsSpan()).SequenceEqual(parent.Entry.Path))
+            {
+                var expected = Path.Combine(parent.Entry.Path, node.Entry.Name);
+                if (TryMove(path, expected))
+                    node.UpdatePath(node.Entry.Name, expected, Path.Combine(parent.RelativePath, node.Entry.Name));
+            }
+
+            if (node.State == TreeNodeState.Expanded)
+                RemapTreePaths(node.Children, remapped);
         }
-        return false;
+
+        bool TryMove(string from, string to)
+        {
+            if (siblings.Count == 1)
+                return true;
+            if (occupied is null)
+            {
+                occupied = new HashSet<string>(siblings.Count + 1, StringComparer.Ordinal);
+                for (var i = 0; i < siblings.Count; i++)
+                    occupied.Add(siblings[i].Entry.Path);
+            }
+            if (!occupied.Add(to))
+                return false;
+            occupied.Remove(from);
+            return true;
+        }
     }
 
     private bool UpdateGit()

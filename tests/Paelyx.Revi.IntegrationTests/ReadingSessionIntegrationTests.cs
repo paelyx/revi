@@ -1066,6 +1066,39 @@ public sealed class ReadingSessionIntegrationTests
     }
 
     [Fact]
+    public async Task Changes_RenamedExpandedDirectory_UpdatesTrackedAndUntrackedDescendants()
+    {
+        using var repo = new Fixture().WithFile("src/sub/tracked.txt", "base");
+        if (!Directory.Exists(repo.PathOf("Src")))
+            return;
+        Git(repo, "init", "-b", "main");
+        Git(repo, "add", ".");
+        Git(repo, "commit", "-m", "initial");
+        repo.WithFile("src/sub/new.txt", "new").WithFile("src/other.txt", "other");
+
+        using var git = new GitStatusReader();
+        using var session = new ReadingSession(repo.Root, new ProjectReader(), git: git);
+        await WaitForPendingReadsAsync(session);
+        session.MoveSelection(1);
+        Assert.Equal("src", session.Selected!.Name);
+        session.ExpandOrEnterSelected();
+        await WaitForPendingReadsAsync(session);
+        session.ExpandOrEnterSelected();
+        Assert.Equal("sub", session.Selected.Name);
+        session.ExpandOrEnterSelected();
+        await WaitForPendingReadsAsync(session);
+
+        Directory.Move(repo.PathOf("src"), repo.PathOf("temp"));
+        Directory.Move(repo.PathOf("temp"), repo.PathOf("Src"));
+        await WaitForGitAsync(session, () => session.Changes.Snapshot!.Marker(repo.PathOf("Src")) == '?');
+
+        string[] paths = ["Src", Path.Combine("Src", "sub"), Path.Combine("Src", "sub", "new.txt"),
+            Path.Combine("Src", "sub", "tracked.txt"), Path.Combine("Src", "other.txt")];
+        Assert.Equal(paths, session.TreeRows.Skip(1).Select(node => node.RelativePath));
+        Assert.Equal(paths.Select(repo.PathOf), session.TreeRows.Skip(1).Select(node => node.Entry.Path));
+    }
+
+    [Fact]
     public async Task Changes_CaseRenamedDirectoryWithUntrackedFile_MatchesDiskCasing()
     {
         using var repo = new Fixture().WithFile("src/tracked.txt", "base");
@@ -1086,6 +1119,34 @@ public sealed class ReadingSessionIntegrationTests
         Assert.Equal(expectedPath, file.FullPath);
         Assert.Equal('?', session.Changes.Snapshot.Marker(repo.PathOf("Src")));
         Assert.Equal('?', session.Changes.Snapshot.Marker(expectedPath));
+    }
+
+    [Theory]
+    [InlineData("Src")]
+    [InlineData("Src/sub")]
+    public async Task Changes_InitializingEmptyNestedGitDirectory_SwitchesFromParentBeforeOpening(string start)
+    {
+        using var repo = new Fixture().WithFile("Other.txt", "parent").WithDirectory("Src/sub");
+        Git(repo, "init", "-b", "parent");
+        using var git = new GitStatusReader();
+        using var session = new ReadingSession(repo.PathOf(start), new ProjectReader(), git: git);
+        await WaitForPendingReadsAsync(session);
+        session.FocusChanges();
+        await WaitForPendingReadsAsync(session);
+        var generation = session.Changes.Snapshot!.Generation;
+
+        repo.WithDirectory("Src/.git");
+        await WaitForGitAsync(session, () => session.Changes.Snapshot?.Generation > generation);
+        Assert.Equal("parent", session.Changes.Snapshot.Branch);
+        Assert.Equal("Other.txt", session.Changes.Selected!.Change.Path);
+
+        Git(repo, "-C", "Src", "init", "-b", "child");
+        await WaitForGitAsync(session, () => session.Changes.Snapshot?.Branch == "child");
+        Assert.Equal(repo.PathOf("Src"), session.Changes.Snapshot.Root);
+        Assert.Equal(GitState.Clean, session.Changes.State);
+        Assert.Null(session.Changes.Selected);
+        Assert.False(session.OpenChange());
+        Assert.Empty(session.Tabs);
     }
 
     [Fact]

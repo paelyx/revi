@@ -702,6 +702,69 @@ public sealed class MainWindowTests
     }
 
     [Fact]
+    public void Render_GitRefreshUpdatesUnselectedFileNameAndColorIndependently()
+    {
+        var git = new ControlledGit();
+        var data = new Builder().WithFile("a.txt").WithFile("b.txt");
+        using var session = new ReadingSession(".", data, git: git);
+        session.UpdateReads();
+        var window = new MainWindow(session);
+        Assert.Contains(TerminalTheme.Text + "   b.txt", window.Render(140, 12));
+
+        git.Finish("", new GitChange("b.txt", '.', 'M'));
+        session.UpdateReads();
+        Assert.Contains(TerminalTheme.GitColor('M') + "   b.txt", window.Render(140, 12));
+
+        data.ResolvePath = path => path == "b.txt" ? "B.txt" : path;
+        session.FocusChanges();
+        session.EscapeChanges();
+        git.Finish("", new GitChange("b.txt", '.', 'M'));
+        session.UpdateReads();
+        Assert.Contains(TerminalTheme.GitColor('M') + "   B.txt", window.Render(140, 12));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Render_GitRefreshChangesTabCasing_RedrawsModifiedLabelWithoutResize(bool duplicate)
+    {
+        var git = new ControlledGit();
+        var data = new Builder().WithFile("readme.txt", "text");
+        if (duplicate)
+            data.WithDirectory("src").WithChildren("src", "readme.txt");
+        using var session = new ReadingSession(".", data, settings: new(false), git: git);
+        session.UpdateReads();
+        git.Finish("");
+        session.UpdateReads();
+        if (duplicate)
+        {
+            session.MoveSelection(1);
+            session.ExpandOrEnterSelected();
+            session.UpdateReads();
+            session.ExpandOrEnterSelected();
+        }
+        session.OpenSelected();
+        session.UpdateReads();
+        Assert.True(session.Insert("edit"));
+        var tab = session.Editor!;
+        var before = duplicate ? Path.Combine("src", "readme.txt") : "readme.txt";
+        var after = duplicate ? Path.Combine("Src", "readme.txt") : "Readme.txt";
+        var path = tab.Path;
+        data.ResolvePath = value => value == path ? after : value;
+        session.FocusChanges();
+        session.EscapeChanges();
+        var window = new MainWindow(session);
+        Assert.Contains(TerminalTheme.Cursor.Start + before + "*" + TerminalTheme.Cursor.End, window.Render(140, 12));
+
+        git.Finish("");
+        session.UpdateReads();
+
+        Assert.Same(tab, session.Editor);
+        Assert.Contains(TerminalTheme.Cursor.Start + after + "*" + TerminalTheme.Cursor.End, window.Render(140, 12));
+        Assert.Empty(window.Render(140, 12));
+    }
+
+    [Fact]
     public void Render_TruncatedModifiedDuplicateTab_KeepsStarDuringPreviewAndAfterEsc()
     {
         var data = new Builder()
@@ -2330,6 +2393,8 @@ public sealed class MainWindowTests
         private string? _requestedFile;
 
         public TaskCompletionSource<FilePreview> Pending { get; } = new();
+        public Func<string, string>? ResolvePath { get; set; }
+        public Func<string, string>? CreatePathResolver(CancellationToken token) => ResolvePath;
 
         public Builder WithRequestedFile(string name)
         {

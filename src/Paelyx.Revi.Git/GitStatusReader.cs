@@ -136,6 +136,8 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
         "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "GIT_PREFIX", "GIT_NAMESPACE"
     ];
 
+    private static readonly string[] MetadataEntries = ["HEAD", "objects", "refs", "commondir"];
+
     private void Watch(Repository repo, CancellationToken token)
     {
         lock (_gate)
@@ -148,7 +150,13 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
             var boundaries = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { metadata };
             for (var dir = repo.Directory; dir is not null && !dir.Equals(repo.Root, StringComparison.OrdinalIgnoreCase);
                 dir = Path.GetDirectoryName(dir))
-                boundaries.Add(Path.Combine(dir, ".git"));
+            {
+                var nested = Path.Combine(dir, ".git");
+                boundaries.Add(nested);
+                // Git can still discover the parent while a nested .git directory is incomplete.
+                foreach (var entry in MetadataEntries)
+                    boundaries.Add(Path.Combine(nested, entry));
+            }
             var git = metadata + Path.DirectorySeparatorChar;
             var rootPrefix = Path.EndsInDirectorySeparator(repo.Root) ? repo.Root : repo.Root + Path.DirectorySeparatorChar;
             var refs = Path.Combine(repo.Common, "refs") + Path.DirectorySeparatorChar;
@@ -214,11 +222,7 @@ public sealed class GitStatusReader(string executable = "git") : IGitStatusReade
                 && Directory.Exists(Path.Combine(metadata, "refs"))
             : File.Exists(metadata);
 
-    private static bool IsMetadataEntry(string? name) =>
-        name is not null && (name.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("objects", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("refs", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("commondir", StringComparison.OrdinalIgnoreCase));
+    private static bool IsMetadataEntry(string? name) => MetadataEntries.Contains(name, StringComparer.OrdinalIgnoreCase);
 
     private void WatchOutside(string directory, bool hadGit, bool hadMetadata, CancellationToken token)
     {

@@ -16,10 +16,11 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
     private int _width;
     private int _height;
     private int _treeFirst;
+    private (string Name, int Indent, string Color, string Output)[] _fileRows = [];
     private int _tabBarWidth = -1;
     private SessionFocus _tabBarFocus;
     private DocumentTab? _tabBarActiveTab;
-    private readonly List<(DocumentTab Tab, string Suffix)> _tabBarTabs = [];
+    private readonly List<(string Name, string RelativePath, string Suffix)> _tabBarTabs = [];
     private long? _loadingAt;
     // Retain a bounded set of rendered rows for vertical movement and edits elsewhere on screen.
     private readonly record struct RenderedLine(int Index, int Digits, int Offset, int From, int To, string Text,
@@ -55,6 +56,7 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             _tabBarWidth = -1;
             _renderedTreeVersion = -1;
             _renderedContentVersion = -1;
+            _fileRows = new (string, int, string, string)[Rows];
             _editorRows = [];
             _statusSlotWidth = 0;
             _frame.Clear();
@@ -288,6 +290,19 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
             var baseStyle = node.Entry.IsDirectory ? TerminalTheme.Directory : TerminalTheme.Text;
             if (!node.IsExpanded && session.Changes.Snapshot is { } snapshot)
                 baseStyle = TerminalTheme.GitColor(snapshot.Marker(node.Entry.Path), baseStyle);
+            if (!node.Entry.IsDirectory)
+            {
+                // Key by tree index so scrolling can reuse the overlapping rows.
+                ref var cached = ref _fileRows[index % _fileRows.Length];
+                if (cached.Name != node.Entry.Name || cached.Indent != indentWidth || cached.Color != baseStyle)
+                {
+                    var label = TerminalText.Clip(" " + indent + marker + node.Entry.Name, width);
+                    cached = (node.Entry.Name, indentWidth, baseStyle, baseStyle + label);
+                }
+                _frame.Write(1, row + 1, width, cached.Output);
+                continue;
+            }
+
             var mainText = TerminalText.Clip(" " + indent + marker + node.Entry.Name, width);
             if (suffix.Length == 0)
             {
@@ -395,7 +410,9 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
 
         for (var i = 0; i < tabs.Count; i++)
         {
-            if (!ReferenceEquals(_tabBarTabs[i].Tab, tabs[i]) || _tabBarTabs[i].Suffix != Suffix(tabs[i]))
+            var tab = tabs[i];
+            var cached = _tabBarTabs[i];
+            if (cached.Name != tab.Name || cached.RelativePath != tab.RelativePath || cached.Suffix != Suffix(tab))
                 return true;
         }
 
@@ -410,7 +427,10 @@ internal sealed partial class MainWindow(ReadingSession session, IClipboard? cli
         _tabBarActiveTab = session.ActiveTab;
         _tabBarTabs.Clear();
         for (var i = 0; i < tabs.Count; i++)
-            _tabBarTabs.Add((tabs[i], Suffix(tabs[i])));
+        {
+            var tab = tabs[i];
+            _tabBarTabs.Add((tab.Name, tab.RelativePath, Suffix(tab)));
+        }
     }
 
     private string Suffix(DocumentTab tab) =>
